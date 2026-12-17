@@ -259,10 +259,8 @@ impl App {
                         }
                     }
 
-                    Event::Mouse(mouse) => {
-                        if self.handle_mouse(mouse, terminal.size()?).await? {
-                            return Ok(());
-                        }
+                    Event::Mouse(mouse) if self.handle_mouse(mouse, terminal.size()?).await? => {
+                        return Ok(());
                     }
                     _ => {}
                 }

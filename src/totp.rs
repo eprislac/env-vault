@@ -180,8 +180,8 @@ mod tests {
     fn verification_uses_six_digit_totp_and_returns_false_for_mismatch() {
         let secret = base32_encode(b"12345678901234567890");
 
-        assert_eq!(verify_code_at(&secret, "287082", 59).unwrap(), true);
-        assert_eq!(verify_code_at(&secret, "000000", 59).unwrap(), false);
+        assert!(verify_code_at(&secret, "287082", 59).unwrap());
+        assert!(!verify_code_at(&secret, "000000", 59).unwrap());
         assert!(verify_code_at(&secret, "12345x", 59).is_err());
     }
 }

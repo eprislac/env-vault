@@ -1,7 +1,14 @@
 [package]
 name = "env-vault"
+authors = ["Edward Prislac"]
 version = "0.1.0"
 edition = "2021"
+description = "A local, encrypted secrets manager for macOS"
+license = "MIT"
+repository = "https://github.com/eprislac/env-vault"
+readme = "README.md"
+keywords = ["secrets", "password-manager", "encryption", "cli", "macos"]
+categories = ["command-line-utilities", "cryptography"]
 
 [dependencies]
 # CLI parsing

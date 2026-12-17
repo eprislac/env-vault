@@ -105,6 +105,29 @@ pub fn reset_keychain() -> Result<()> {
     Ok(())
 }
 
+pub fn remove_all_env_vault_entries() -> Result<()> {
+    for (service, user) in [
+        (SERVICE_NAME, "env-vault"),
+        (SERVICE_2FA, "env-vault"),
+        (LEGACY_SERVICE_NAME, "envault"),
+        (LEGACY_SERVICE_2FA, "envault"),
+    ] {
+        delete_entry(service, user)?;
+    }
+
+    Ok(())
+}
+
+fn delete_entry(service: &str, user: &str) -> Result<()> {
+    let entry = Entry::new(service, user)?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(anyhow::anyhow!(
+            "Failed to remove Keychain entry {service}: {error}"
+        )),
+    }
+}
+
 #[allow(dead_code)]
 pub fn get_password_from_user(prompt: &str) -> Result<String> {
     Ok(rpassword::prompt_password(prompt)?)
@@ -140,4 +163,21 @@ pub fn remove_totp_secret() -> Result<()> {
         let _ = entry.delete_credential();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_keychain_entry_is_idempotent() {
+        let service = "env-vault-uninstall-test";
+        let user = "test-user";
+        let entry = Entry::new(service, user).unwrap();
+        entry.set_password("test-only-value").unwrap();
+
+        delete_entry(service, user).unwrap();
+        assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+        delete_entry(service, user).unwrap();
+    }
 }

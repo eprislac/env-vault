@@ -34,6 +34,16 @@ at login, and launchd stops it at logout or restart. `env-vault install` remains
 available to explicitly reinstall the service.
 Existing database and Keychain data are migrated automatically on first run.
 
+Cargo does not run cleanup hooks when removing a package. To completely remove
+env-vault before uninstalling its binary, run
+`env-vault uninstall` and confirm by typing `DELETE`, then run
+`cargo uninstall env-vault`. Use `env-vault uninstall --yes` to skip the prompt.
+This deletes env-vault's local data, LaunchAgents, and current and legacy
+Keychain entries. Manually remove any Env-Vault shell helper snippets you added
+to your shell configuration. Reinstalling after cleanup starts with a new
+database and Keychain key. Filesystem deletion is not a guarantee of secure
+erasure from backups, snapshots, or storage media.
+
 For shell helpers, append the generated script to your shell configuration:
 
 ```bash
@@ -184,6 +194,7 @@ CREATE TABLE secrets (
 | `list` | List all secret names | `env-vault list` |
 | `delete` | Remove a secret | `env-vault delete api_key` |
 | `reset` | Reset keychain entry | `env-vault reset` |
+| `uninstall` | Remove env-vault data, Keychain entries, and login services | `env-vault uninstall` |
 | `source` | Output shell integration code for the current shell | `env-vault source` |
 | `service` | Manage HTTP API server | `env-vault service start` |
 
@@ -198,6 +209,7 @@ Simply run `env-vault` without any command to launch the interactive menu.
 - **Key Size**: 256 bits (32 bytes)
 - **Nonce**: 12 random bytes, unique per secret
 - **Authentication**: Built-in with GCM mode
+- **Post-quantum**: AES-256 retains roughly 128 bits of brute-force security against Grover's algorithm. This app uses no public-key encryption or key exchange, so a post-quantum KEM is not needed for its local at-rest encryption.
 
 ### Key Storage
 - **Location**: macOS Keychain (System Credential Storage)
@@ -464,6 +476,7 @@ CREATE TABLE secrets (
 | Command | Description |
 |---------|-------------|
 | `reset` | Reset keychain entry (requires new password on next operation) |
+| `uninstall` | Remove env-vault data, Keychain entries, and login services |
 | `source` | Output shell integration code for the current shell |
 | `tui` | Launch interactive terminal UI |
 | `service start` | Start HTTP API server |
@@ -496,6 +509,7 @@ curl -H "Authorization: Bearer $(env-vault get api_token)" https://api.example.c
 - **Key Size**: 256 bits (32 bytes)
 - **Nonce**: 12 random bytes, unique per secret
 - **Authentication**: Built-in with GCM mode
+- **Post-quantum**: AES-256 retains roughly 128 bits of brute-force security against Grover's algorithm. This app uses no public-key encryption or key exchange, so a post-quantum KEM is not needed for its local at-rest encryption.
 
 ### Key Storage
 - **Location**: macOS Keychain (System Credential Storage)

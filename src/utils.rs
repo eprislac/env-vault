@@ -5,6 +5,43 @@ pub fn get_data_dir() -> PathBuf {
     data_root().join("env-vault")
 }
 
+pub fn app_data_directories(additional_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = vec![data_root()];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join(".local").join("share"));
+    }
+    roots.extend_from_slice(additional_roots);
+
+    let mut directories = Vec::new();
+    for root in roots {
+        for name in ["env-vault", "envault"] {
+            let directory = root.join(name);
+            if !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+    }
+    directories
+}
+
+pub fn remove_app_data(additional_roots: &[PathBuf]) -> Result<()> {
+    remove_directories(app_data_directories(additional_roots))
+}
+
+fn remove_directories(directories: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+    for directory in directories {
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                std::fs::remove_dir_all(&directory)?;
+            }
+            Ok(_) => std::fs::remove_file(&directory)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 pub fn migrate_legacy_data_dir() -> Result<()> {
     migrate_data_dir(&data_root())
 }
@@ -66,5 +103,23 @@ mod tests {
         std::fs::create_dir(temp_dir.path().join("env-vault")).unwrap();
 
         assert!(migrate_data_dir(temp_dir.path()).is_err());
+    }
+
+    #[test]
+    fn removes_current_and_legacy_data_without_touching_siblings() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let current = temp_dir.path().join("env-vault");
+        let legacy = temp_dir.path().join("envault");
+        let unrelated = temp_dir.path().join("other-app");
+        std::fs::create_dir(&current).unwrap();
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(current.join("secrets.db"), b"secret data").unwrap();
+
+        remove_directories([current.clone(), legacy.clone()]).unwrap();
+
+        assert!(!current.exists());
+        assert!(!legacy.exists());
+        assert!(unrelated.exists());
     }
 }

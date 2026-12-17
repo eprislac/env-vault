@@ -16,6 +16,7 @@ fn auto_install_runs_for_normal_use_but_not_management_commands() {
     for command in [
         Commands::Install,
         Commands::Init,
+        Commands::Uninstall { yes: false },
         Commands::Source { shell: None },
         Commands::Service {
             action: ServiceCommands::Status,
@@ -25,6 +26,10 @@ fn auto_install_runs_for_normal_use_but_not_management_commands() {
             command: Some(command)
         }));
     }
+
+    assert!(!crate::should_migrate_legacy_data(&Cli {
+        command: Some(Commands::Uninstall { yes: false })
+    }));
 }
 
 /// Test that init creates the data directory and initializes database

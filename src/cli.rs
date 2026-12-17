@@ -43,6 +43,13 @@ pub enum Commands {
     /// Reset keychain entry
     Reset,
 
+    /// Remove env-vault data, Keychain entries, and login services
+    Uninstall {
+        /// Do not prompt before permanently deleting env-vault data
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// Start/stop the service
     Service {
         #[command(subcommand)]

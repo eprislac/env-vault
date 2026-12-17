@@ -6,6 +6,7 @@ use anyhow::Result;
 use ring::rand::SecureRandom;
 use tracing::{debug, error};
 
+// AES-256 retains a 128-bit security margin against Grover's algorithm.
 pub type AesGcm = Aes256Gcm;
 
 pub fn generate_key() -> [u8; 32] {

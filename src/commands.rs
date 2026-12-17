@@ -15,6 +15,7 @@ impl Commands {
             Some(CliCommands::Delete { name }) => Self::delete(name).await,
             Some(CliCommands::List) => Self::list().await,
             Some(CliCommands::Reset) => Self::reset().await,
+            Some(CliCommands::Uninstall { yes }) => Self::uninstall(yes).await,
             Some(CliCommands::Service { action }) => match action {
                 crate::cli::ServiceCommands::Start { daemon } => Self::start_service(daemon).await,
                 crate::cli::ServiceCommands::Stop => Self::stop_service().await,
@@ -132,6 +133,34 @@ impl Commands {
         Ok(())
     }
 
+    pub async fn uninstall(yes: bool) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            if !yes && !confirm_uninstall()? {
+                println!("Uninstall cancelled.");
+                return Ok(());
+            }
+
+            let plan = crate::service::prepare_uninstall().await?;
+            crate::utils::remove_app_data(&plan.data_roots)?;
+            crate::keychain::remove_all_env_vault_entries()?;
+            crate::service::finish_uninstall(plan)?;
+
+            println!(
+                "Env-Vault data, Keychain entries, and LaunchAgents removed. \
+                 Remove the binary with `cargo uninstall env-vault`."
+            );
+            println!("Remove any Env-Vault shell helper snippets from your shell configuration manually.");
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = yes;
+            anyhow::bail!("Complete uninstall is currently supported on macOS only")
+        }
+    }
+
     pub async fn start_service(daemon: bool) -> Result<()> {
         crate::service::start_service(daemon).await
     }
@@ -161,6 +190,21 @@ impl Commands {
     pub async fn run_tui() -> Result<()> {
         crate::tui::run().await
     }
+}
+
+#[cfg(target_os = "macos")]
+fn confirm_uninstall() -> Result<bool> {
+    use std::io::{self, Write};
+
+    print!(
+        "This permanently deletes all env-vault secrets and local data. \
+         Type DELETE to continue: "
+    );
+    io::stdout().flush()?;
+
+    let mut confirmation = String::new();
+    io::stdin().read_line(&mut confirmation)?;
+    Ok(confirmation.trim() == "DELETE")
 }
 
 fn shell_integration(shell: &str) -> Result<&'static str> {
