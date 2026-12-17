@@ -69,8 +69,10 @@ This opens an interactive menu with:
 - **[1] Set Secret** - Create or update a secret
 - **[2] List Secrets** - View all stored secrets
 - **[3] Delete Secret** - Remove a secret
-- **[4] Reset Password** - Reset master password
-- **[5] Exit** - Close env-vault
+- **[4] Setup 2FA** - Enable two-factor authentication
+- **[5] Disable 2FA** - Disable two-factor authentication
+- **[6] Reset Encryption Key** - Remove the current key; existing secrets become unreadable
+- **[7] Exit** - Close env-vault
 
 **Navigation:**
 - Use **↑ ↓** arrow keys to select menu items
@@ -114,9 +116,11 @@ The TUI features a polished Gruvbox dark theme with:
 │  ▶ [0] Get Secret (Retrieve and display a secret)        │
 │    [1] Set Secret (Create or update a secret)            │
 │    [2] List Secrets (Show all stored secrets)            │
-│    [3] Delete Secret (Remove a secret)                   │
-│    [4] Reset Password (Reset master password)            │
-│    [5] Exit (Exit env-vault)                               │
+│    [3] Delete Secret (Remove a secret)                    │
+│    [4] Setup 2FA (Enable two-factor authentication)      │
+│    [5] Disable 2FA (Disable two-factor authentication)   │
+│    [6] Reset Encryption Key                               │
+│    [7] Exit (Exit env-vault)                               │
 │                                                           │
 ├───────────────────────────────────────────────────────────┤
 │                                                           │
@@ -193,7 +197,7 @@ CREATE TABLE secrets (
 | `get` | Retrieve a secret | `env-vault get api_key` |
 | `list` | List all secret names | `env-vault list` |
 | `delete` | Remove a secret | `env-vault delete api_key` |
-| `reset` | Reset keychain entry | `env-vault reset` |
+| `reset` | Delete the encryption key; existing secrets become unreadable | `env-vault reset` |
 | `uninstall` | Remove env-vault data, Keychain entries, and login services | `env-vault uninstall` |
 | `source` | Output shell integration code for the current shell | `env-vault source` |
 | `service` | Manage HTTP API server | `env-vault service start` |
@@ -217,11 +221,18 @@ Simply run `env-vault` without any command to launch the interactive menu.
 - **Availability**: Available to current user via system APIs
 - **Protection**: Protected by OS-level security policies
 
+### Reset behavior
+`env-vault reset` deletes the Keychain encryption key but leaves the encrypted
+database in place. Existing secret values cannot be recovered with a new key.
+Run `env-vault init` to create a fresh key for new secrets. The TUI reset action
+creates a replacement key immediately; neither reset path re-encrypts existing
+records.
+
 ### Best Practices
 1. Initialize env-vault on a secure, encrypted filesystem
 2. Regularly audit secrets with `List Secrets`
 3. Delete secrets when no longer needed
-4. Use `Reset Password` before sharing a machine
+4. Use `env-vault uninstall` to remove local data and Keychain entries when retiring an installation; `reset` only removes the encryption key.
 5. Keep macOS and Rust toolchain up to date
 
 ## Development
@@ -236,7 +247,7 @@ src/
 ├── encryption.rs   -- AES-256-GCM encryption/decryption
 ├── keychain.rs     -- macOS Keychain integration
 ├── tui.rs          -- Terminal UI with number-based menu
-├── service.rs      -- HTTP server (planned)
+├── service.rs      -- HTTP API server and LaunchAgent management
 ├── utils.rs        -- Utility functions
 └── tests.rs        -- Comprehensive test suite
 ```
@@ -266,6 +277,11 @@ cargo test -- --nocapture
 
 #### Test Isolation
 Tests use thread-local database path overrides to ensure each test runs in an isolated, temporary database. The `test_database_operations` test verifies exactly 3 secrets are present after insertion.
+
+#### GitHub Actions
+The Rust Tests workflow runs `cargo test --locked` on macOS for pushes and pull
+requests. The CodeQL workflow analyzes Rust on pushes and pull requests to
+`main`, weekly, and by manual dispatch.
 
 ### Building
 
@@ -475,7 +491,7 @@ CREATE TABLE secrets (
 
 | Command | Description |
 |---------|-------------|
-| `reset` | Reset keychain entry (requires new password on next operation) |
+| `reset` | Delete the encryption key; existing secrets become unreadable |
 | `uninstall` | Remove env-vault data, Keychain entries, and login services |
 | `source` | Output shell integration code for the current shell |
 | `tui` | Launch interactive terminal UI |
@@ -517,11 +533,18 @@ curl -H "Authorization: Bearer $(env-vault get api_token)" https://api.example.c
 - **Availability**: Available to current user via system APIs
 - **Protection**: Protected by OS-level security policies
 
+### Reset behavior
+`env-vault reset` deletes the Keychain encryption key but leaves the encrypted
+database in place. Existing secret values cannot be recovered with a new key.
+Run `env-vault init` to create a fresh key for new secrets. The TUI reset action
+creates a replacement key immediately; neither reset path re-encrypts existing
+records.
+
 ### Best Practices
 1. Initialize env-vault on a secure, encrypted filesystem
 2. Regularly audit secrets with `env-vault list`
 3. Delete secrets when no longer needed
-4. Use `env-vault reset` before sharing a machine
+4. Use `env-vault uninstall` to remove local data and Keychain entries when retiring an installation; `reset` only removes the encryption key.
 5. Keep macOS and Rust toolchain up to date
 
 ## Development
@@ -536,7 +559,7 @@ src/
 ├── encryption.rs   # AES-256-GCM encryption/decryption
 ├── keychain.rs     # macOS Keychain integration
 ├── tui.rs          # Terminal UI (ratatui + crossterm)
-├── service.rs      # HTTP server (planned)
+├── service.rs      # HTTP API server and LaunchAgent management
 ├── utils.rs        # Utility functions
 └── tests.rs        # Comprehensive test suite
 ```
@@ -566,6 +589,11 @@ cargo test -- --nocapture
 
 #### Test Isolation
 Tests use thread-local database path overrides to ensure each test runs in an isolated, temporary database. The `test_database_operations` test verifies exactly 3 secrets are present after insertion.
+
+#### GitHub Actions
+The Rust Tests workflow runs `cargo test --locked` on macOS for pushes and pull
+requests. The CodeQL workflow analyzes Rust on pushes and pull requests to
+`main`, weekly, and by manual dispatch.
 
 ### Building
 

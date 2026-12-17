@@ -127,9 +127,12 @@ impl Commands {
     }
 
     pub async fn reset() -> Result<()> {
-        // Reset keychain entry
+        // Delete the key; existing database records remain encrypted with it.
         crate::keychain::reset_keychain()?;
-        println!("Keychain entry reset. You will need to set a new password.");
+        println!(
+            "Encryption key removed. Existing secrets can no longer be decrypted. \
+             Run `env-vault init` to create a fresh key."
+        );
         Ok(())
     }
 

@@ -40,7 +40,7 @@ pub enum Commands {
     /// List all secrets (non-interactive)
     List,
 
-    /// Reset keychain entry
+    /// Delete the encryption key; existing secrets will become unreadable
     Reset,
 
     /// Remove env-vault data, Keychain entries, and login services

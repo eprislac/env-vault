@@ -93,7 +93,7 @@ impl MenuItem {
             MenuItem::Delete => "Delete Secret",
             MenuItem::Setup2FA => "Setup 2FA",
             MenuItem::Disable2FA => "Disable 2FA",
-            MenuItem::Reset => "Reset Password",
+            MenuItem::Reset => "Reset Encryption Key",
             MenuItem::Exit => "Exit",
         }
     }
@@ -106,7 +106,7 @@ impl MenuItem {
             MenuItem::Delete => "Remove a secret",
             MenuItem::Setup2FA => "Enable two-factor authentication",
             MenuItem::Disable2FA => "Disable two-factor authentication",
-            MenuItem::Reset => "Reset master password",
+            MenuItem::Reset => "Delete the current encryption key",
             MenuItem::Exit => "Exit env-vault",
         }
     }
@@ -630,7 +630,10 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     crate::keychain::reset_keychain()?;
                     init_keychain()?;
-                    self.message = Some("Master password reset successfully".to_string());
+                    self.message = Some(
+                        "Encryption key reset; existing secrets can no longer be decrypted."
+                            .to_string(),
+                    );
                     self.message_type = MessageType::Success;
                     self.mode = InputMode::Menu;
                 }
@@ -1328,7 +1331,7 @@ impl App {
 
     fn draw_reset_confirm(&self, frame: &mut ratatui::Frame, area: Rect) {
         let confirmation = Paragraph::new(Line::from(vec![
-            Span::raw("Reset master password? "),
+            Span::raw("Reset encryption key? Existing secrets will become unreadable. "),
             Span::styled(
                 "(y/n)",
                 Style::default().fg(SECONDARY).add_modifier(Modifier::BOLD),
@@ -1336,7 +1339,7 @@ impl App {
         ]))
         .block(
             Block::default()
-                .title("Reset Password")
+                .title("Reset Encryption Key")
                 .borders(Borders::ALL)
                 .style(Style::default().fg(FG)),
         )
