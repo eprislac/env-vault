@@ -1,4 +1,4 @@
-//! Tests for envault
+//! Tests for env-vault
 
 use tempfile::tempdir;
 
@@ -31,7 +31,7 @@ fn auto_install_runs_for_normal_use_but_not_management_commands() {
 #[tokio::test]
 async fn test_init_creates_data_directory_and_db() {
     let temp_dir = tempdir().unwrap();
-    let data_dir = temp_dir.path().join("envault-test");
+    let data_dir = temp_dir.path().join("env-vault-test");
 
     // Set test database override to use temp directory
     let db_path = data_dir.join("secrets.db");
@@ -124,7 +124,7 @@ async fn test_encryption_decryption() {
 /// Test keychain operations with custom service name
 #[tokio::test]
 async fn test_keychain_operations() {
-    let service_name = "envault-test-keychain-unique";
+    let service_name = "env-vault-test-keychain-unique";
     let username = "test-user";
 
     // Clean up any existing credentials
@@ -154,7 +154,7 @@ fn test_cli_help() {
     use clap::Parser;
 
     // Test that --version works
-    let result = Cli::try_parse_from(["envault", "--version"]);
+    let result = Cli::try_parse_from(["env-vault", "--version"]);
     assert!(result.is_err(), "Version should exit");
 }
 
@@ -227,7 +227,7 @@ async fn test_database_operations() {
 #[test]
 fn test_password_input_flow() {
     // Test that keyring works for basic operations
-    let service_name = "envault-test-pwflow";
+    let service_name = "env-vault-test-pwflow";
     let username = "test";
 
     // Clean up first - delete if exists

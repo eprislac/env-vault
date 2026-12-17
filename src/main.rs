@@ -19,6 +19,7 @@ use commands::Commands;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    utils::migrate_legacy_data_dir()?;
     logging::init();
 
     let cli = Cli::parse();

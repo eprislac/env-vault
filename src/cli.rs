@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(name = "envault")]
+#[command(name = "env-vault")]
 #[command(about = "A local HashiCorp-Vault-style tool for encrypted secrets")]
 #[command(version = "0.1.0")]
 pub struct Cli {
@@ -11,10 +11,10 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Initialize envault and install its login service
+    /// Initialize env-vault and install its login service
     Install,
 
-    /// Initialize envault
+    /// Initialize env-vault
     Init,
 
     /// Get a secret (non-interactive)

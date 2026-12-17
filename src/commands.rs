@@ -40,7 +40,7 @@ impl Commands {
         // Initialize keychain entry
         crate::keychain::init_keychain()?;
 
-        println!("Initialized envault at {}", data_dir.display());
+        println!("Initialized env-vault at {}", data_dir.display());
         Ok(())
     }
 
@@ -49,8 +49,8 @@ impl Commands {
         {
             Self::init().await?;
             crate::service::install_service().await?;
-            println!("Envault will start at login and stop at logout or restart.");
-            println!("Add shell helpers with: envault source");
+            println!("Env-Vault will start at login and stop at logout or restart.");
+            println!("Add shell helpers with: env-vault source");
             Ok(())
         }
 
@@ -152,7 +152,7 @@ impl Commands {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
             })
-            .ok_or_else(|| anyhow::anyhow!("Specify a shell: envault source bash|zsh|fish"))?;
+            .ok_or_else(|| anyhow::anyhow!("Specify a shell: env-vault source bash|zsh|fish"))?;
 
         print!("{}", shell_integration(&shell)?);
         Ok(())
@@ -165,23 +165,23 @@ impl Commands {
 
 fn shell_integration(shell: &str) -> Result<&'static str> {
     match shell {
-        "bash" | "zsh" => Ok("# Envault shell helpers\n\
-                 envault_get() { envault get \"$1\"; }\n\
-                 envault_set() { envault set \"$1\" \"$2\"; }\n\
-                 envault_delete() { envault delete \"$1\"; }\n\
-                 envault_list() { envault list; }\n"),
-        "fish" => Ok("# Envault shell helpers\n\
-                 function envault_get\n\
-                     envault get $argv[1]\n\
+        "bash" | "zsh" => Ok("# Env-Vault shell helpers\n\
+                 env_vault_get() { env-vault get \"$1\"; }\n\
+                 env_vault_set() { env-vault set \"$1\" \"$2\"; }\n\
+                 env_vault_delete() { env-vault delete \"$1\"; }\n\
+                 env_vault_list() { env-vault list; }\n"),
+        "fish" => Ok("# Env-Vault shell helpers\n\
+                 function env_vault_get\n\
+                     env-vault get $argv[1]\n\
                  end\n\
-                 function envault_set\n\
-                     envault set $argv[1] \"$argv[2]\"\n\
+                 function env_vault_set\n\
+                     env-vault set $argv[1] \"$argv[2]\"\n\
                  end\n\
-                 function envault_delete\n\
-                     envault delete $argv[1]\n\
+                 function env_vault_delete\n\
+                     env-vault delete $argv[1]\n\
                  end\n\
-                 function envault_list\n\
-                     envault list\n\
+                 function env_vault_list\n\
+                     env-vault list\n\
                  end\n"),
         _ => anyhow::bail!(
             "Unsupported shell '{}'. Supported shells: bash, zsh, fish",
@@ -196,10 +196,12 @@ mod tests {
 
     #[test]
     fn shell_integration_matches_requested_shell() {
-        assert!(shell_integration("zsh").unwrap().contains("envault_get()"));
+        assert!(shell_integration("zsh")
+            .unwrap()
+            .contains("env_vault_get()"));
         assert!(shell_integration("fish")
             .unwrap()
-            .contains("function envault_get"));
+            .contains("function env_vault_get"));
         assert!(shell_integration("pwsh").is_err());
     }
 }

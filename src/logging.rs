@@ -8,7 +8,7 @@ pub fn init() {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     let file_appender =
-        tracing_appender::rolling::daily(crate::utils::get_data_dir(), "envault.log");
+        tracing_appender::rolling::daily(crate::utils::get_data_dir(), "env-vault.log");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
     LOG_GUARD
         .set(guard)

@@ -37,7 +37,7 @@ struct AppState {
 }
 
 fn get_pid_file() -> PathBuf {
-    crate::utils::get_data_dir().join("envault.pid")
+    crate::utils::get_data_dir().join("env-vault.pid")
 }
 
 fn get_log_file() -> PathBuf {
@@ -71,7 +71,9 @@ pub async fn install_service() -> Result<()> {
     {
         use std::process::Command;
 
-        const LABEL: &str = "com.envault.service";
+        remove_legacy_launch_agent().await?;
+
+        const LABEL: &str = "com.env-vault.service";
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
@@ -108,7 +110,7 @@ pub async fn install_service() -> Result<()> {
                 .output()?;
             if !unloaded.status.success() {
                 anyhow::bail!(
-                    "Could not unload existing envault LaunchAgent: {}",
+                    "Could not unload existing env-vault LaunchAgent: {}",
                     String::from_utf8_lossy(&unloaded.stderr).trim()
                 );
             }
@@ -129,7 +131,7 @@ pub async fn install_service() -> Result<()> {
             .output()?;
         if !loaded.status.success() {
             anyhow::bail!(
-                "Could not load envault LaunchAgent: {}",
+                "Could not load env-vault LaunchAgent: {}",
                 String::from_utf8_lossy(&loaded.stderr).trim()
             );
         }
@@ -166,17 +168,17 @@ pub async fn install_service() -> Result<()> {
                 String::from_utf8_lossy(&state.stderr).trim().to_string()
             };
             anyhow::bail!(
-                "Envault LaunchAgent loaded but service did not become healthy within 60 seconds: \
+                "Env-Vault LaunchAgent loaded but service did not become healthy within 60 seconds: \
                  {health_error}. \
                  Check {} and {}. launchctl: {}",
-                data_dir.join("envault.log").display(),
+                data_dir.join("env-vault.log").display(),
                 data_dir.join("service-error.log").display(),
                 launchctl_details
             );
         }
 
         println!(
-            "Installed and verified envault LaunchAgent at {}",
+            "Installed and verified env-vault LaunchAgent at {}",
             plist_path.display()
         );
         Ok(())
@@ -191,6 +193,7 @@ pub async fn install_service() -> Result<()> {
 pub async fn ensure_service_installed() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        remove_legacy_launch_agent().await?;
         if matches!(query_health().await, Ok(true)) {
             return Ok(());
         }
@@ -202,6 +205,70 @@ pub async fn ensure_service_installed() -> Result<()> {
     {
         Ok(())
     }
+}
+
+async fn remove_legacy_launch_agent() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+
+        const LEGACY_LABEL: &str = "com.envault.service";
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+        let plist_path = home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LEGACY_LABEL}.plist"));
+        let uid = Command::new("id").arg("-u").output()?;
+        if !uid.status.success() {
+            anyhow::bail!(
+                "Could not determine current user ID: {}",
+                String::from_utf8_lossy(&uid.stderr).trim()
+            );
+        }
+
+        let domain = format!("gui/{}", String::from_utf8_lossy(&uid.stdout).trim());
+        let target = format!("{domain}/{LEGACY_LABEL}");
+        let loaded = Command::new("launchctl")
+            .arg("print")
+            .arg(&target)
+            .output()?;
+        if loaded.status.success() {
+            let unloaded = Command::new("launchctl")
+                .arg("bootout")
+                .arg(&target)
+                .output()?;
+            if !unloaded.status.success() {
+                anyhow::bail!(
+                    "Could not unload the previous env-vault LaunchAgent: {}",
+                    String::from_utf8_lossy(&unloaded.stderr).trim()
+                );
+            }
+
+            let mut stopped = false;
+            for _ in 0..100 {
+                if !matches!(query_health().await, Ok(true)) {
+                    stopped = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if !stopped {
+                anyhow::bail!("The previous env-vault service did not stop after unloading");
+            }
+            let pid_file = get_pid_file();
+            if pid_file.exists() {
+                fs::remove_file(pid_file)?;
+            }
+        }
+
+        if plist_path.exists() {
+            fs::remove_file(plist_path)?;
+        }
+    }
+
+    Ok(())
 }
 
 fn launch_agent_plist(
@@ -221,7 +288,7 @@ fn launch_agent_plist(
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.envault.service</string>
+    <string>com.env-vault.service</string>
     <key>ProgramArguments</key>
     <array>
         <string>{executable}</string>
@@ -645,12 +712,12 @@ mod tests {
     #[test]
     fn launch_agent_escapes_paths_and_starts_service_at_login() {
         let plist = launch_agent_plist(
-            std::path::Path::new("/Applications/Envault & Tools/envault"),
-            std::path::Path::new("/Users/test/.local/share/envault"),
+            std::path::Path::new("/Applications/Env-Vault & Tools/env-vault"),
+            std::path::Path::new("/Users/test/.local/share/env-vault"),
             std::path::Path::new("/Users/test"),
         );
 
-        assert!(plist.contains("/Applications/Envault &amp; Tools/envault"));
+        assert!(plist.contains("/Applications/Env-Vault &amp; Tools/env-vault"));
         assert!(plist.contains(
             "<key>XDG_DATA_HOME</key>\n        <string>/Users/test/.local/share</string>"
         ));
@@ -662,8 +729,8 @@ mod tests {
     #[test]
     fn launch_agent_plist_is_valid_macos_property_list() {
         let plist = launch_agent_plist(
-            std::path::Path::new("/usr/local/bin/envault"),
-            std::path::Path::new("/Users/test/.local/share/envault"),
+            std::path::Path::new("/usr/local/bin/env-vault"),
+            std::path::Path::new("/Users/test/.local/share/env-vault"),
             std::path::Path::new("/Users/test"),
         );
         let file = tempfile::NamedTempFile::new().unwrap();

@@ -1,8 +1,8 @@
-# envault
+# env-vault
 
 ![Alright then, keep your secrets.](assets/mask_keep_your_secrets.png)
 
-A local, encrypted secrets manager for macOS built in Rust. Inspired by HashiCorp Vault, envault provides a simple, secure way to store and retrieve sensitive information using industry-standard encryption and your system's secure keychain.
+A local, encrypted secrets manager for macOS built in Rust. Inspired by HashiCorp Vault, env-vault provides a simple, secure way to store and retrieve sensitive information using industry-standard encryption and your system's secure keychain.
 
 ## Features
 
@@ -20,37 +20,38 @@ A local, encrypted secrets manager for macOS built in Rust. Inspired by HashiCor
 ### Installation
 From crates.io:
 ```bash
-cargo install envault
+cargo install env-vault
 ```
 From source:
 ```bash
 cargo install --path .
 ```
 
-On the first normal run, envault initializes the database and macOS Keychain,
+On the first normal run, env-vault initializes the database and macOS Keychain,
 installs its LaunchAgent, and starts the HTTP service automatically. You do not
-need to run `envault install` after installing the binary. The service starts
-at login, and launchd stops it at logout or restart. `envault install` remains
+need to run `env-vault install` after installing the binary. The service starts
+at login, and launchd stops it at logout or restart. `env-vault install` remains
 available to explicitly reinstall the service.
+Existing database and Keychain data are migrated automatically on first run.
 
 For shell helpers, append the generated script to your shell configuration:
 
 ```bash
-envault source zsh >> ~/.zshrc
+env-vault source zsh >> ~/.zshrc
 ```
 
-Use `envault source bash >> ~/.bashrc` for Bash, or
-`mkdir -p ~/.config/fish/conf.d && envault source fish > ~/.config/fish/conf.d/envault.fish`
+Use `env-vault source bash >> ~/.bashrc` for Bash, or
+`mkdir -p ~/.config/fish/conf.d && env-vault source fish > ~/.config/fish/conf.d/env-vault.fish`
 for Fish.
-Without an argument, `envault source` detects the current shell. `envault init`
-remains available to initialize envault without installing the login service.
+Without an argument, `env-vault source` detects the current shell. `env-vault init`
+remains available to initialize env-vault without installing the login service.
 
 ### Interactive Mode (Default)
 
-Simply run `envault` with no arguments to launch the TUI:
+Simply run `env-vault` with no arguments to launch the TUI:
 
 ```bash
-envault
+env-vault
 ```
 
 This opens an interactive menu with:
@@ -59,7 +60,7 @@ This opens an interactive menu with:
 - **[2] List Secrets** - View all stored secrets
 - **[3] Delete Secret** - Remove a secret
 - **[4] Reset Password** - Reset master password
-- **[5] Exit** - Close envault
+- **[5] Exit** - Close env-vault
 
 **Navigation:**
 - Use **↑ ↓** arrow keys to select menu items
@@ -73,17 +74,17 @@ For scripting or automation, use direct commands:
 
 ```bash
 # Store a secret
-envault set my_api_key "super_secret_password"
+env-vault set my_api_key "super_secret_password"
 
 # Retrieve a secret
-envault get my_api_key
+env-vault get my_api_key
 # Output: super_secret_password
 
 # List all secrets
-envault list
+env-vault list
 
 # Delete a secret
-envault delete my_api_key
+env-vault delete my_api_key
 ```
 
 ## User Interface
@@ -97,7 +98,7 @@ The TUI features a polished Gruvbox dark theme with:
 - **Visual selection indicator** showing highlighted menu item
 
 ```
-┌─── 🔐 envault                              02:45:23 ────┐
+┌─── 🔐 env-vault                              02:45:23 ────┐
 │                                                           │
 │  Main Menu                                                │
 │  ▶ [0] Get Secret (Retrieve and display a secret)        │
@@ -105,7 +106,7 @@ The TUI features a polished Gruvbox dark theme with:
 │    [2] List Secrets (Show all stored secrets)            │
 │    [3] Delete Secret (Remove a secret)                   │
 │    [4] Reset Password (Reset master password)            │
-│    [5] Exit (Exit envault)                               │
+│    [5] Exit (Exit env-vault)                               │
 │                                                           │
 ├───────────────────────────────────────────────────────────┤
 │                                                           │
@@ -116,17 +117,17 @@ The TUI features a polished Gruvbox dark theme with:
 ## Data Storage
 
 ### Database
-- **Location**: `~/.local/share/envault/secrets.db`
+- **Location**: `~/.local/share/env-vault/secrets.db`
 - **Format**: SQLite with WAL (Write-Ahead Logging)
 - **Features**: Crash-safe, atomic transactions
 
 ### Keychain
-- **Service**: `envault`
-- **Username**: `envault`
+- **Service**: `env-vault`
+- **Username**: `env-vault`
 - **Content**: 32-byte encryption key
 
 ### Configuration
-- **Location**: `~/.local/share/envault/tui_config.json`
+- **Location**: `~/.local/share/env-vault/tui_config.json`
 - **Contains**: TUI preferences and password metadata
 
 ## Architecture
@@ -176,19 +177,19 @@ CREATE TABLE secrets (
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `install` | Manually initialize/reinstall its macOS login service (normally automatic on first use) | `envault install` |
-| `init` | Initialize envault database and keychain | `envault init` |
-| `set` | Store a secret (non-interactive) | `envault set api_key "value"` |
-| `get` | Retrieve a secret | `envault get api_key` |
-| `list` | List all secret names | `envault list` |
-| `delete` | Remove a secret | `envault delete api_key` |
-| `reset` | Reset keychain entry | `envault reset` |
-| `source` | Output shell integration code for the current shell | `envault source` |
-| `service` | Manage HTTP API server | `envault service start` |
+| `install` | Manually initialize/reinstall its macOS login service (normally automatic on first use) | `env-vault install` |
+| `init` | Initialize env-vault database and keychain | `env-vault init` |
+| `set` | Store a secret (non-interactive) | `env-vault set api_key "value"` |
+| `get` | Retrieve a secret | `env-vault get api_key` |
+| `list` | List all secret names | `env-vault list` |
+| `delete` | Remove a secret | `env-vault delete api_key` |
+| `reset` | Reset keychain entry | `env-vault reset` |
+| `source` | Output shell integration code for the current shell | `env-vault source` |
+| `service` | Manage HTTP API server | `env-vault service start` |
 
 ### Interactive TUI (Default)
 
-Simply run `envault` without any command to launch the interactive menu.
+Simply run `env-vault` without any command to launch the interactive menu.
 
 ## Security Considerations
 
@@ -205,7 +206,7 @@ Simply run `envault` without any command to launch the interactive menu.
 - **Protection**: Protected by OS-level security policies
 
 ### Best Practices
-1. Initialize envault on a secure, encrypted filesystem
+1. Initialize env-vault on a secure, encrypted filesystem
 2. Regularly audit secrets with `List Secrets`
 3. Delete secrets when no longer needed
 4. Use `Reset Password` before sharing a machine
@@ -335,13 +336,13 @@ cargo clippy
 ## Troubleshooting
 
 ### "no such table: secrets"
-Database not initialized. Run `envault init` first.
+Database not initialized. Run `env-vault init` first.
 
 ### "Failed to check keychain"
 Keychain access denied. Check System Preferences > Security & Privacy.
 
 ### "Invalid UTF-8 in plaintext"
-Secret contains non-UTF-8 data. Currently envault only supports UTF-8 strings.
+Secret contains non-UTF-8 data. Currently env-vault only supports UTF-8 strings.
 
 ### "Secret already exists"
 Database has UNIQUE constraint on secret names. Delete existing secret first or use a different name.
@@ -382,7 +383,7 @@ All PRs must:
 For issues, feature requests, or questions:
 - Check the troubleshooting section above
 - Review test cases for usage examples
-- Inspect database: `sqlite3 ~/.local/share/envault/secrets.db`
+- Inspect database: `sqlite3 ~/.local/share/env-vault/secrets.db`
 
 ---
 
@@ -391,17 +392,17 @@ For issues, feature requests, or questions:
 ## Data Storage
 
 ### Database
-- **Location**: `~/.local/share/envault/secrets.db`
+- **Location**: `~/.local/share/env-vault/secrets.db`
 - **Format**: SQLite with WAL (Write-Ahead Logging)
 - **Features**: Crash-safe, atomic transactions
 
 ### Keychain
-- **Service**: `envault`
-- **Username**: `envault`
+- **Service**: `env-vault`
+- **Username**: `env-vault`
 - **Content**: 32-byte encryption key (hex-encoded)
 
 ### Configuration
-- **Location**: `~/.local/share/envault/tui_config.json`
+- **Location**: `~/.local/share/env-vault/tui_config.json`
 - **Contains**: TUI preferences and password metadata
 
 ## Architecture
@@ -451,12 +452,12 @@ CREATE TABLE secrets (
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `install` | Manually initialize/reinstall its macOS login service (normally automatic on first use) | `envault install` |
-| `init` | Initialize envault database and keychain | `envault init` |
-| `set` | Store a secret (interactive or direct) | `envault set api_key "value"` |
-| `get` | Retrieve a secret | `envault get api_key` |
-| `list` | List all secret names | `envault list` |
-| `delete` | Remove a secret | `envault delete api_key` |
+| `install` | Manually initialize/reinstall its macOS login service (normally automatic on first use) | `env-vault install` |
+| `init` | Initialize env-vault database and keychain | `env-vault init` |
+| `set` | Store a secret (interactive or direct) | `env-vault set api_key "value"` |
+| `get` | Retrieve a secret | `env-vault get api_key` |
+| `list` | List all secret names | `env-vault list` |
+| `delete` | Remove a secret | `env-vault delete api_key` |
 
 ### Advanced
 
@@ -471,21 +472,21 @@ CREATE TABLE secrets (
 
 ## Shell Integration
 
-`envault source` prints shell helpers for the detected shell. Append them once
+`env-vault source` prints shell helpers for the detected shell. Append them once
 to your shell configuration:
 
 ```bash
-envault source zsh >> ~/.zshrc
+env-vault source zsh >> ~/.zshrc
 ```
 
-Use `envault source bash >> ~/.bashrc` for Bash, or
-`envault source fish > ~/.config/fish/conf.d/envault.fish` for Fish.
+Use `env-vault source bash >> ~/.bashrc` for Bash, or
+`env-vault source fish > ~/.config/fish/conf.d/env-vault.fish` for Fish.
 
 Then use secrets directly:
 ```bash
 # In shell scripts
-export DATABASE_URL=$(envault get db_password)
-curl -H "Authorization: Bearer $(envault get api_token)" https://api.example.com
+export DATABASE_URL=$(env-vault get db_password)
+curl -H "Authorization: Bearer $(env-vault get api_token)" https://api.example.com
 ```
 
 ## Security Considerations
@@ -503,10 +504,10 @@ curl -H "Authorization: Bearer $(envault get api_token)" https://api.example.com
 - **Protection**: Protected by OS-level security policies
 
 ### Best Practices
-1. Initialize envault on a secure, encrypted filesystem
-2. Regularly audit secrets with `envault list`
+1. Initialize env-vault on a secure, encrypted filesystem
+2. Regularly audit secrets with `env-vault list`
 3. Delete secrets when no longer needed
-4. Use `envault reset` before sharing a machine
+4. Use `env-vault reset` before sharing a machine
 5. Keep macOS and Rust toolchain up to date
 
 ## Development
@@ -630,13 +631,13 @@ cargo clippy
 ## Troubleshooting
 
 ### "no such table: secrets"
-Database not initialized. Run `envault init` first.
+Database not initialized. Run `env-vault init` first.
 
 ### "Failed to check keychain"
 Keychain access denied. Check System Preferences > Security & Privacy.
 
 ### "Invalid UTF-8 in plaintext"
-Secret contains non-UTF-8 data. Currently envault only supports UTF-8 strings.
+Secret contains non-UTF-8 data. Currently env-vault only supports UTF-8 strings.
 
 ### "Secret already exists"
 Database has UNIQUE constraint on secret names. Delete existing secret first or use a different name.
@@ -671,7 +672,7 @@ All PRs must:
 For issues, feature requests, or questions:
 - Check the troubleshooting section above
 - Review test cases for usage examples
-- Inspect database: `sqlite3 ~/.local/share/envault/secrets.db`
+- Inspect database: `sqlite3 ~/.local/share/env-vault/secrets.db`
 
 ---
 

@@ -107,7 +107,7 @@ impl MenuItem {
             MenuItem::Setup2FA => "Enable two-factor authentication",
             MenuItem::Disable2FA => "Disable two-factor authentication",
             MenuItem::Reset => "Reset master password",
-            MenuItem::Exit => "Exit envault",
+            MenuItem::Exit => "Exit env-vault",
         }
     }
 
@@ -786,7 +786,7 @@ impl App {
             }
             MenuItem::Setup2FA => {
                 let secret = generate_secret();
-                let uri = get_provisioning_uri(&secret, "envault", "envault");
+                let uri = get_provisioning_uri(&secret, "env-vault", "env-vault");
                 let qr_code =
                     generate_qr_code(&uri).unwrap_or_else(|_| "Failed to generate QR".to_string());
                 self.mode = InputMode::Setup2FA {
@@ -1095,7 +1095,7 @@ impl App {
     }
 
     fn draw_header(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let title = "🔐 envault";
+        let title = "🔐 env-vault";
         let time = Local::now().format("%H:%M:%S").to_string();
 
         let header = Paragraph::new(Line::from(vec![

@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn generated_qr_code_uses_half_height_cells_and_quiet_zone() {
-        let uri = "otpauth://totp/envault:envault?secret=JBSWY3DPEHPK3PXP&issuer=envault";
+        let uri = "otpauth://totp/env-vault:env-vault?secret=JBSWY3DPEHPK3PXP&issuer=env-vault";
         let rendered = generate_qr_code(uri).unwrap();
         let code = QrCode::with_error_correction_level(uri, EcLevel::L).unwrap();
         let width = code.width() + 8;

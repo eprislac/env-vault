@@ -2,23 +2,27 @@ use anyhow::Result;
 use keyring::Entry;
 use tracing::{debug, error, info};
 
-const SERVICE_NAME: &str = "envault";
-const SERVICE_2FA: &str = "envault-2fa";
+const SERVICE_NAME: &str = "env-vault";
+const SERVICE_2FA: &str = "env-vault-2fa";
+const LEGACY_SERVICE_NAME: &str = "envault";
+const LEGACY_SERVICE_2FA: &str = "envault-2fa";
 
 pub fn init_keychain() -> Result<()> {
     debug!("Initializing keychain entry");
-    let entry = Entry::new(SERVICE_NAME, "envault")?;
+    let entry = Entry::new(SERVICE_NAME, "env-vault")?;
 
     match entry.get_password() {
         Ok(_) => {
             debug!("Keychain entry already exists, skipping initialization");
         }
         Err(keyring::Error::NoEntry) => {
-            debug!("Keychain entry not found, generating new key");
-            let key = crate::encryption::generate_key();
-            let hex_key = hex::encode(key);
-            entry.set_password(&hex_key)?;
-            info!("Successfully initialized keychain entry with new encryption key");
+            if !migrate_legacy_entry(&entry, LEGACY_SERVICE_NAME, "envault")? {
+                debug!("Keychain entry not found, generating new key");
+                let key = crate::encryption::generate_key();
+                let hex_key = hex::encode(key);
+                entry.set_password(&hex_key)?;
+                info!("Successfully initialized keychain entry with new encryption key");
+            }
         }
         Err(e) => {
             error!("Failed to check keychain: {}", e);
@@ -26,12 +30,43 @@ pub fn init_keychain() -> Result<()> {
         }
     }
 
+    migrate_legacy_entry(
+        &Entry::new(SERVICE_2FA, "env-vault")?,
+        LEGACY_SERVICE_2FA,
+        "envault",
+    )?;
+
     Ok(())
+}
+
+fn migrate_legacy_entry(entry: &Entry, legacy_service: &str, legacy_user: &str) -> Result<bool> {
+    match entry.get_password() {
+        Ok(_) => return Ok(false),
+        Err(keyring::Error::NoEntry) => {}
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "Failed to check new keychain entry: {error}"
+            ))
+        }
+    }
+
+    let legacy_entry = Entry::new(legacy_service, legacy_user)?;
+    match legacy_entry.get_password() {
+        Ok(password) => {
+            entry.set_password(&password)?;
+            info!("Migrated an existing env-vault keychain entry");
+            Ok(true)
+        }
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(error) => Err(anyhow::anyhow!(
+            "Failed to read legacy keychain entry: {error}"
+        )),
+    }
 }
 
 pub fn get_key() -> Result<[u8; 32]> {
     debug!("Retrieving encryption key from keychain");
-    let entry = Entry::new(SERVICE_NAME, "envault")?;
+    let entry = Entry::new(SERVICE_NAME, "env-vault")?;
     let hex_password = entry.get_password()?;
 
     // Decode hex string back to bytes
@@ -60,7 +95,7 @@ pub fn get_key() -> Result<[u8; 32]> {
 
 pub fn reset_keychain() -> Result<()> {
     debug!("Resetting keychain entry");
-    let entry = Entry::new(SERVICE_NAME, "envault")?;
+    let entry = Entry::new(SERVICE_NAME, "env-vault")?;
     match entry.delete_credential() {
         Ok(_) => {}
         Err(keyring::Error::NoEntry) => {}
@@ -77,7 +112,7 @@ pub fn get_password_from_user(prompt: &str) -> Result<String> {
 
 /// Check if 2FA is set up
 pub fn has_totp_secret() -> bool {
-    if let Ok(entry) = Entry::new(SERVICE_2FA, "envault") {
+    if let Ok(entry) = Entry::new(SERVICE_2FA, "env-vault") {
         entry.get_password().is_ok()
     } else {
         false
@@ -86,7 +121,7 @@ pub fn has_totp_secret() -> bool {
 
 /// Get TOTP secret from keychain
 pub fn get_totp_secret() -> Result<String> {
-    let entry = Entry::new(SERVICE_2FA, "envault")?;
+    let entry = Entry::new(SERVICE_2FA, "env-vault")?;
     entry
         .get_password()
         .map_err(|e| anyhow::anyhow!("Failed to get TOTP secret: {}", e))
@@ -94,14 +129,14 @@ pub fn get_totp_secret() -> Result<String> {
 
 /// Set TOTP secret in keychain
 pub fn set_totp_secret(secret: &str) -> Result<()> {
-    let entry = Entry::new(SERVICE_2FA, "envault")?;
+    let entry = Entry::new(SERVICE_2FA, "env-vault")?;
     entry.set_password(secret)?;
     Ok(())
 }
 
 /// Remove TOTP secret from keychain (disable 2FA)
 pub fn remove_totp_secret() -> Result<()> {
-    if let Ok(entry) = Entry::new(SERVICE_2FA, "envault") {
+    if let Ok(entry) = Entry::new(SERVICE_2FA, "env-vault") {
         let _ = entry.delete_credential();
     }
     Ok(())

@@ -608,7 +608,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "envault"
+name = "env-vault"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
