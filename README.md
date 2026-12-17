@@ -11,9 +11,9 @@ A local, encrypted secrets manager for macOS built in Rust. Inspired by HashiCor
 - **SQLite Database**: WAL mode for crash-safe operations
 - **Interactive TUI**: Beautiful terminal interface (default mode) with Gruvbox theme
 - **CLI Interface**: Non-interactive commands for scripting
-- **Service Mode**: HTTP API server on port 54321, managed at login by macOS LaunchAgent
 - **Source Command**: Shell integration for seamless secret access
 - **Fresh Key Fetching**: Key retrieved from Keychain on every operation (no stale caching)
+- **Startup Notices**: After login, shows available updates and a count of secrets older than 90 days
 
 ## Quick Start
 
@@ -27,22 +27,20 @@ From source:
 cargo install --path .
 ```
 
-On the first normal run, env-vault initializes the database and macOS Keychain,
-installs its LaunchAgent, and starts the HTTP service automatically. You do not
-need to run `env-vault install` after installing the binary. The service starts
-at login, and launchd stops it at logout or restart. `env-vault install` remains
-available to explicitly reinstall the service.
+On the first normal run, env-vault initializes its database and macOS Keychain.
+Secret retrieval is performed directly by the CLI; no background service is
+required.
 Existing database and Keychain data are migrated automatically on first run.
 
 Cargo does not run cleanup hooks when removing a package. To completely remove
 env-vault before uninstalling its binary, run
 `env-vault uninstall` and confirm by typing `DELETE`, then run
 `cargo uninstall env-vault`. Use `env-vault uninstall --yes` to skip the prompt.
-This deletes env-vault's local data, LaunchAgents, and current and legacy
-Keychain entries. Manually remove any Env-Vault shell helper snippets you added
-to your shell configuration. Reinstalling after cleanup starts with a new
-database and Keychain key. Filesystem deletion is not a guarantee of secure
-erasure from backups, snapshots, or storage media.
+This deletes env-vault's local data and Keychain entries, and removes any
+LaunchAgents left by older versions. Manually remove any Env-Vault shell helper
+snippets you added to your shell configuration. Reinstalling after cleanup
+starts with a new database and Keychain key. Filesystem deletion is not a
+guarantee of secure erasure from backups, snapshots, or storage media.
 
 For shell helpers, append the generated script to your shell configuration:
 
@@ -54,7 +52,7 @@ Use `env-vault source bash >> ~/.bashrc` for Bash, or
 `mkdir -p ~/.config/fish/conf.d && env-vault source fish > ~/.config/fish/conf.d/env-vault.fish`
 for Fish.
 Without an argument, `env-vault source` detects the current shell. `env-vault init`
-remains available to initialize env-vault without installing the login service.
+is also available to initialize the vault without opening the TUI.
 
 ### Interactive Mode (Default)
 
@@ -69,10 +67,11 @@ This opens an interactive menu with:
 - **[1] Set Secret** - Create or update a secret
 - **[2] List Secrets** - View all stored secrets
 - **[3] Delete Secret** - Remove a secret
-- **[4] Setup 2FA** - Enable two-factor authentication
-- **[5] Disable 2FA** - Disable two-factor authentication
-- **[6] Reset Encryption Key** - Remove the current key; existing secrets become unreadable
-- **[7] Exit** - Close env-vault
+- **[4] Rotate Secret** - Replace a secret value while keeping its name
+- **[5] Setup 2FA** - Enable two-factor authentication
+- **[6] Disable 2FA** - Disable two-factor authentication
+- **[7] Reset Encryption Key** - Remove the current key; existing secrets become unreadable
+- **[8] Exit** - Close env-vault
 
 **Navigation:**
 - Use **↑ ↓** arrow keys to select menu items
@@ -97,6 +96,9 @@ env-vault list
 
 # Delete a secret
 env-vault delete my_api_key
+
+# Rotate a secret (prompts for the replacement value without echoing it)
+env-vault rotate my_api_key
 ```
 
 ## User Interface
@@ -117,10 +119,11 @@ The TUI features a polished Gruvbox dark theme with:
 │    [1] Set Secret (Create or update a secret)            │
 │    [2] List Secrets (Show all stored secrets)            │
 │    [3] Delete Secret (Remove a secret)                    │
-│    [4] Setup 2FA (Enable two-factor authentication)      │
-│    [5] Disable 2FA (Disable two-factor authentication)   │
-│    [6] Reset Encryption Key                               │
-│    [7] Exit (Exit env-vault)                               │
+│    [4] Rotate Secret (Replace a value under the same name)│
+│    [5] Setup 2FA (Enable two-factor authentication)      │
+│    [6] Disable 2FA (Disable two-factor authentication)   │
+│    [7] Reset Encryption Key                               │
+│    [8] Exit (Exit env-vault)                               │
 │                                                           │
 ├───────────────────────────────────────────────────────────┤
 │                                                           │
@@ -191,16 +194,15 @@ CREATE TABLE secrets (
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `install` | Manually initialize/reinstall its macOS login service (normally automatic on first use) | `env-vault install` |
 | `init` | Initialize env-vault database and keychain | `env-vault init` |
 | `set` | Store a secret (non-interactive) | `env-vault set api_key "value"` |
+| `rotate` | Replace a secret value under the same name (prompts securely) | `env-vault rotate api_key` |
 | `get` | Retrieve a secret | `env-vault get api_key` |
 | `list` | List all secret names | `env-vault list` |
 | `delete` | Remove a secret | `env-vault delete api_key` |
 | `reset` | Delete the encryption key; existing secrets become unreadable | `env-vault reset` |
-| `uninstall` | Remove env-vault data, Keychain entries, and login services | `env-vault uninstall` |
+| `uninstall` | Remove env-vault data, Keychain entries, and legacy login services | `env-vault uninstall` |
 | `source` | Output shell integration code for the current shell | `env-vault source` |
-| `service` | Manage HTTP API server | `env-vault service start` |
 
 ### Interactive TUI (Default)
 
@@ -228,6 +230,15 @@ Run `env-vault init` to create a fresh key for new secrets. The TUI reset action
 creates a replacement key immediately; neither reset path re-encrypts existing
 records.
 
+### Update Check
+At TUI startup, env-vault makes a public request to crates.io for its latest
+published version. It sends no secrets; if a newer version is found, a notice
+appears after login (including 2FA when enabled). Network failures do not block
+the TUI. As with any network request, crates.io receives normal request
+metadata such as the IP address and User-Agent. The notice suggests
+`cargo install env-vault --force` to update. The same notice also reports the
+number of stored secrets older than 90 days.
+
 ### Best Practices
 1. Initialize env-vault on a secure, encrypted filesystem
 2. Regularly audit secrets with `List Secrets`
@@ -247,7 +258,7 @@ src/
 ├── encryption.rs   -- AES-256-GCM encryption/decryption
 ├── keychain.rs     -- macOS Keychain integration
 ├── tui.rs          -- Terminal UI with number-based menu
-├── service.rs      -- HTTP API server and LaunchAgent management
+├── legacy_service.rs -- Cleanup of LaunchAgents created by older versions
 ├── utils.rs        -- Utility functions
 └── tests.rs        -- Comprehensive test suite
 ```
@@ -308,6 +319,7 @@ cargo clippy
 - **clap**: CLI argument parsing with derive macros
 - **tokio**: Async runtime
 - **sqlx**: Type-safe SQL query builder (SQLite)
+- **reqwest**: HTTP client for crates.io release checks
 
 ### Encryption & Security
 - **aes-gcm**: AES-256-GCM encryption
@@ -321,6 +333,7 @@ cargo clippy
 
 ### Utilities
 - **chrono**: Date/time handling
+- **semver**: Version comparison for release checks
 - **serde/serde_json**: Serialization
 - **anyhow**: Error handling
 - **thiserror**: Error types
@@ -328,38 +341,6 @@ cargo clippy
 
 ### Development
 - **tempfile**: Temporary directories for tests
-
-## Roadmap
-
-### Phase 1: Foundation ✅
-- [x] Database with SQLite + WAL
-- [x] AES-256-GCM encryption
-- [x] Keychain integration
-- [x] CLI commands (get, set, delete, list)
-- [x] Comprehensive tests
-
-### Phase 2: TUI ✅
-- [x] Interactive terminal interface
-- [x] Number-based menu items (0-5)
-- [x] Arrow key navigation
-- [x] Enter to execute
-- [x] Gruvbox theme
-- [ ] Password age warnings
-- [ ] Multi-select operations
-
-### Phase 3: Service/API
-- [ ] HTTP server on port 54321
-- [ ] `/get`, `/set`, `/list`, `/delete`, `/healthz` endpoints
-- [ ] Token-based authentication
-- [ ] Request/response logging
-
-### Phase 4: Advanced
-- [ ] 2FA support
-- [ ] Secret rotation policies
-- [ ] Audit logging
-- [ ] Backup/restore functionality
-- [ ] Multi-user support
-- [ ] Secret expiration
 
 ## Troubleshooting
 
@@ -470,7 +451,7 @@ CREATE TABLE secrets (
 ```
 
 ### Key Features
-- **Fresh Key Fetching**: Every operation (`get`, `set`, `delete`) fetches the key fresh from Keychain
+- **Fresh Key Fetching**: Every operation (`get`, `set`, `rotate`, `delete`) fetches the key fresh from Keychain
 - **No Caching**: Eliminates risk of stale keys in memory
 - **Thread-Safe**: Keychain operations synchronized by macOS
 
@@ -480,9 +461,9 @@ CREATE TABLE secrets (
 
 | Command | Description | Example |
 |---------|-------------|---------|
-| `install` | Manually initialize/reinstall its macOS login service (normally automatic on first use) | `env-vault install` |
 | `init` | Initialize env-vault database and keychain | `env-vault init` |
 | `set` | Store a secret (interactive or direct) | `env-vault set api_key "value"` |
+| `rotate` | Replace a secret value under the same name (prompts securely) | `env-vault rotate api_key` |
 | `get` | Retrieve a secret | `env-vault get api_key` |
 | `list` | List all secret names | `env-vault list` |
 | `delete` | Remove a secret | `env-vault delete api_key` |
@@ -492,12 +473,9 @@ CREATE TABLE secrets (
 | Command | Description |
 |---------|-------------|
 | `reset` | Delete the encryption key; existing secrets become unreadable |
-| `uninstall` | Remove env-vault data, Keychain entries, and login services |
+| `uninstall` | Remove env-vault data, Keychain entries, and legacy login services |
 | `source` | Output shell integration code for the current shell |
 | `tui` | Launch interactive terminal UI |
-| `service start` | Start HTTP API server |
-| `service stop` | Stop API server |
-| `service status` | Check server status |
 
 ## Shell Integration
 
@@ -510,6 +488,41 @@ env-vault source zsh >> ~/.zshrc
 
 Use `env-vault source bash >> ~/.bashrc` for Bash, or
 `env-vault source fish > ~/.config/fish/conf.d/env-vault.fish` for Fish.
+
+### Using Secrets in Dotfiles and Config Files
+
+The generated shell helper can retrieve a value when needed. For example, add a
+wrapper to `~/.zshrc` or `~/.bashrc` that supplies a secret only to the command:
+
+```bash
+deploy() {
+  DEPLOY_TOKEN="$(env_vault_get deploy_token)" deploy-tool "$@"
+}
+```
+
+For YAML or TOML, use environment-variable placeholders only when the
+application reading the file supports expanding them:
+
+```yaml
+# config.yaml
+api_token: "${API_TOKEN}"
+```
+
+```toml
+# config.toml
+api_token = "${API_TOKEN}"
+```
+
+Launch that application with the value retrieved from env-vault:
+
+```bash
+API_TOKEN="$(env-vault get api_token)" app --config config.yaml
+```
+
+YAML and TOML do not expand environment variables by themselves. If the
+application does not support expansion or environment-based secrets, env-vault
+cannot substitute values into its static config automatically. Avoid writing
+rendered secrets into tracked or persistent config files.
 
 Then use secrets directly:
 ```bash
@@ -540,6 +553,15 @@ Run `env-vault init` to create a fresh key for new secrets. The TUI reset action
 creates a replacement key immediately; neither reset path re-encrypts existing
 records.
 
+### Update Check
+At TUI startup, env-vault makes a public request to crates.io for its latest
+published version. It sends no secrets; if a newer version is found, a notice
+appears after login (including 2FA when enabled). Network failures do not block
+the TUI. As with any network request, crates.io receives normal request
+metadata such as the IP address and User-Agent. The notice suggests
+`cargo install env-vault --force` to update. The same notice also reports the
+number of stored secrets older than 90 days.
+
 ### Best Practices
 1. Initialize env-vault on a secure, encrypted filesystem
 2. Regularly audit secrets with `env-vault list`
@@ -559,7 +581,7 @@ src/
 ├── encryption.rs   # AES-256-GCM encryption/decryption
 ├── keychain.rs     # macOS Keychain integration
 ├── tui.rs          # Terminal UI (ratatui + crossterm)
-├── service.rs      # HTTP API server and LaunchAgent management
+├── legacy_service.rs # Cleanup of LaunchAgents created by older versions
 ├── utils.rs        # Utility functions
 └── tests.rs        # Comprehensive test suite
 ```
@@ -620,6 +642,7 @@ cargo clippy
 - **clap**: CLI argument parsing with derive macros
 - **tokio**: Async runtime
 - **sqlx**: Type-safe SQL query builder (SQLite)
+- **reqwest**: HTTP client for crates.io release checks
 
 ### Encryption & Security
 - **aes-gcm**: AES-256-GCM encryption
@@ -632,6 +655,7 @@ cargo clippy
 
 ### Utilities
 - **chrono**: Date/time handling
+- **semver**: Version comparison for release checks
 - **serde/serde_json**: Serialization
 - **anyhow**: Error handling
 - **thiserror**: Error types
@@ -646,34 +670,21 @@ cargo clippy
 - [x] Database with SQLite + WAL
 - [x] AES-256-GCM encryption
 - [x] Keychain integration
-- [x] CLI commands (get, set, delete, list)
+- [x] CLI commands (get, set, rotate, delete, list)
 - [x] Comprehensive tests
 
 ### Phase 2: TUI
 - [x] Interactive terminal interface
-- [x] Menu system (get, set, delete, forgot, change, 2FA, quit)
+- [x] Menu for secret management and encryption-key reset
 - [x] Gruvbox theme
-- [ ] Password age warnings
-- [ ] Multi-select operations
+- [x] Password age warnings
 
-### Phase 3: Service/API
-- [ ] HTTP server on port 54321
-- [ ] `/get`, `/set`, `/list`, `/delete`, `/healthz` endpoints
-- [ ] Token-based authentication
-- [ ] Request/response logging
-
-### Phase 4: Advanced
-- [ ] 2FA support
-- [ ] Secret rotation policies
-- [ ] Audit logging
-- [ ] Backup/restore functionality
-- [ ] Multi-user support
-- [ ] Secret expiration
+### Phase 3: Advanced
+- [x] 2FA support
+- [x] Crates.io update notifications
+- [x] Secret rotation (replace the value while preserving the name and refreshing its creation date)
 
 ## Troubleshooting
-
-### "no such table: secrets"
-Database not initialized. Run `env-vault init` first.
 
 ### "Failed to check keychain"
 Keychain access denied. Check System Preferences > Security & Privacy.

@@ -4,6 +4,7 @@ use tracing::{debug, error, info};
 
 const SERVICE_NAME: &str = "env-vault";
 const SERVICE_2FA: &str = "env-vault-2fa";
+const SERVICE_API_TOKEN: &str = "env-vault-api-token";
 const LEGACY_SERVICE_NAME: &str = "envault";
 const LEGACY_SERVICE_2FA: &str = "envault-2fa";
 
@@ -109,6 +110,7 @@ pub fn remove_all_env_vault_entries() -> Result<()> {
     for (service, user) in [
         (SERVICE_NAME, "env-vault"),
         (SERVICE_2FA, "env-vault"),
+        (SERVICE_API_TOKEN, "env-vault"),
         (LEGACY_SERVICE_NAME, "envault"),
         (LEGACY_SERVICE_2FA, "envault"),
     ] {
@@ -116,6 +118,10 @@ pub fn remove_all_env_vault_entries() -> Result<()> {
     }
 
     Ok(())
+}
+
+pub fn remove_legacy_api_token_entry() -> Result<()> {
+    delete_entry(SERVICE_API_TOKEN, "env-vault")
 }
 
 fn delete_entry(service: &str, user: &str) -> Result<()> {

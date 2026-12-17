@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::Local;
+use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, MouseButton, MouseEvent,
@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
     Terminal,
 };
 use std::io;
@@ -65,19 +65,21 @@ enum MenuItem {
     Set = 1,
     List = 2,
     Delete = 3,
-    Setup2FA = 4,
-    Disable2FA = 5,
-    Reset = 6,
-    Exit = 7,
+    Rotate = 4,
+    Setup2FA = 5,
+    Disable2FA = 6,
+    Reset = 7,
+    Exit = 8,
 }
 
 impl MenuItem {
-    fn all() -> [Self; 8] {
+    fn all() -> [Self; 9] {
         [
             MenuItem::Get,
             MenuItem::Set,
             MenuItem::List,
             MenuItem::Delete,
+            MenuItem::Rotate,
             MenuItem::Setup2FA,
             MenuItem::Disable2FA,
             MenuItem::Reset,
@@ -91,6 +93,7 @@ impl MenuItem {
             MenuItem::Set => "Set Secret",
             MenuItem::List => "List Secrets",
             MenuItem::Delete => "Delete Secret",
+            MenuItem::Rotate => "Rotate Secret",
             MenuItem::Setup2FA => "Setup 2FA",
             MenuItem::Disable2FA => "Disable 2FA",
             MenuItem::Reset => "Reset Encryption Key",
@@ -104,6 +107,7 @@ impl MenuItem {
             MenuItem::Set => "Create or update a secret",
             MenuItem::List => "Show all stored secrets",
             MenuItem::Delete => "Remove a secret",
+            MenuItem::Rotate => "Replace a secret value under the same name",
             MenuItem::Setup2FA => "Enable two-factor authentication",
             MenuItem::Disable2FA => "Disable two-factor authentication",
             MenuItem::Reset => "Delete the current encryption key",
@@ -121,10 +125,11 @@ impl MenuItem {
             1 => Some(MenuItem::Set),
             2 => Some(MenuItem::List),
             3 => Some(MenuItem::Delete),
-            4 => Some(MenuItem::Setup2FA),
-            5 => Some(MenuItem::Disable2FA),
-            6 => Some(MenuItem::Reset),
-            7 => Some(MenuItem::Exit),
+            4 => Some(MenuItem::Rotate),
+            5 => Some(MenuItem::Setup2FA),
+            6 => Some(MenuItem::Disable2FA),
+            7 => Some(MenuItem::Reset),
+            8 => Some(MenuItem::Exit),
             _ => None,
         }
     }
@@ -163,6 +168,14 @@ enum InputMode {
     DeleteSecret {
         prompt_state: InputState,
     },
+    RotateSecretName {
+        prompt_state: InputState,
+    },
+    RotateSecret {
+        name: String,
+        value_state: InputState,
+        return_to_list: bool,
+    },
     ConfirmDelete {
         name: String,
         selected_ok: bool,
@@ -176,7 +189,7 @@ enum InputMode {
     Disable2FA {
         code_state: InputState,
     },
-    ResetPassword,
+    ResetEncryptionKey,
 }
 
 #[derive(Debug, Clone)]
@@ -203,13 +216,22 @@ impl InputState {
 pub struct App {
     selected_menu: MenuItem,
     mode: InputMode,
-    secrets: Vec<String>,
+    secrets: Vec<(String, DateTime<Utc>)>,
     search_query: String,
     selected_secret: usize,
     search_focused: bool,
     message: Option<String>,
     message_type: MessageType,
     twofa_verified: bool,
+    pending_update: Option<String>,
+    pending_old_secret_count: usize,
+    update_popup: Option<UpdateNotice>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UpdateNotice {
+    latest_version: Option<String>,
+    old_secret_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -231,6 +253,9 @@ impl App {
             message: None,
             message_type: MessageType::Info,
             twofa_verified: false,
+            pending_update: None,
+            pending_old_secret_count: 0,
+            update_popup: None,
         }
     }
 
@@ -238,7 +263,9 @@ impl App {
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     ) -> Result<()> {
+        let mut update_check = Some(tokio::spawn(crate::update_check::available_version()));
         self.refresh_secrets().await;
+        self.pending_old_secret_count = self.secrets_older_than_ninety_days(&Utc::now());
 
         // Check if 2FA is required
         if has_totp_secret() {
@@ -249,6 +276,27 @@ impl App {
         }
 
         loop {
+            if update_check
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                let check = update_check.take().expect("finished update check exists");
+                match check.await {
+                    Ok(Ok(Some(version))) => {
+                        self.pending_update = Some(version.to_string());
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!("Failed to check for env-vault updates: {error:#}");
+                    }
+                    Err(error) => {
+                        tracing::warn!("Update check task failed: {error}");
+                    }
+                }
+            }
+
+            self.show_pending_notices_after_login(update_check.is_none());
+
             terminal.draw(|frame| self.draw(frame))?;
 
             if event::poll(Duration::from_millis(100))? {
@@ -271,7 +319,7 @@ impl App {
     async fn refresh_secrets(&mut self) {
         match db::list_secrets().await {
             Ok(secrets) => {
-                self.secrets = secrets.into_iter().map(|(name, _)| name).collect();
+                self.secrets = secrets;
                 let filtered_len = self.filtered_secrets().len();
                 if filtered_len == 0 {
                     self.selected_secret = 0;
@@ -288,19 +336,25 @@ impl App {
         }
     }
 
-    fn filtered_secrets(&self) -> Vec<&str> {
+    fn filtered_secrets(&self) -> Vec<&(String, DateTime<Utc>)> {
         let query = self.search_query.to_lowercase();
         self.secrets
             .iter()
-            .map(String::as_str)
-            .filter(|name| name.to_lowercase().contains(&query))
+            .filter(|(name, _)| name.to_lowercase().contains(&query))
             .collect()
+    }
+
+    fn secrets_older_than_ninety_days(&self, now: &DateTime<Utc>) -> usize {
+        self.secrets
+            .iter()
+            .filter(|(_, created_at)| is_older_than_ninety_days(created_at, now))
+            .count()
     }
 
     fn selected_secret_name(&self) -> Option<String> {
         self.filtered_secrets()
             .get(self.selected_secret)
-            .map(|name| (*name).to_string())
+            .map(|(name, _)| name.clone())
     }
 
     fn list_layout(size: Rect) -> Vec<Rect> {
@@ -319,6 +373,13 @@ impl App {
     }
 
     async fn handle_mouse(&mut self, mouse: MouseEvent, size: Rect) -> Result<bool> {
+        if self.update_popup.is_some() {
+            if mouse.kind == event::MouseEventKind::Down(MouseButton::Left) {
+                self.update_popup = None;
+            }
+            return Ok(false);
+        }
+
         if mouse.kind != event::MouseEventKind::Down(MouseButton::Left) {
             return Ok(false);
         }
@@ -333,11 +394,11 @@ impl App {
                     .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
                 {
                     self.search_focused = false;
-                    let visible_rows = chunks[2].height.saturating_sub(2).max(1) as usize;
+                    let visible_rows = chunks[2].height.saturating_sub(3).max(1) as usize;
                     let offset = self
                         .selected_secret
                         .saturating_sub(visible_rows.saturating_sub(1));
-                    let row = offset + mouse.row.saturating_sub(chunks[2].y + 1) as usize;
+                    let row = offset + mouse.row.saturating_sub(chunks[2].y + 2) as usize;
                     if row < self.filtered_secrets().len() {
                         self.selected_secret = row;
                     }
@@ -405,6 +466,11 @@ impl App {
 
     async fn handle_input(&mut self, key: event::KeyEvent) -> Result<bool> {
         use crossterm::event::KeyModifiers;
+
+        if self.update_popup.is_some() {
+            self.update_popup = None;
+            return Ok(false);
+        }
 
         match &mut self.mode {
             InputMode::Login2FA {
@@ -610,6 +676,75 @@ impl App {
                 }
                 _ => {}
             },
+            InputMode::RotateSecretName { prompt_state } => match key.code {
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    prompt_state.add_char(ch);
+                }
+                KeyCode::Backspace => {
+                    prompt_state.remove_char();
+                }
+                KeyCode::Enter => {
+                    let name = prompt_state.input.clone();
+                    if name.is_empty() {
+                        self.set_message(
+                            "Secret name cannot be empty".to_string(),
+                            MessageType::Error,
+                        );
+                    } else {
+                        self.mode = InputMode::RotateSecret {
+                            name,
+                            value_state: InputState::new(),
+                            return_to_list: false,
+                        };
+                        self.message = None;
+                    }
+                }
+                KeyCode::Esc => {
+                    self.mode = InputMode::Menu;
+                    self.message = None;
+                }
+                _ => {}
+            },
+            InputMode::RotateSecret {
+                name,
+                value_state,
+                return_to_list,
+            } => match key.code {
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    value_state.add_char(ch);
+                    self.message = None;
+                }
+                KeyCode::Backspace => {
+                    value_state.remove_char();
+                    self.message = None;
+                }
+                KeyCode::Enter if value_state.input.is_empty() => {
+                    self.set_message(
+                        "Replacement value cannot be empty".to_string(),
+                        MessageType::Error,
+                    );
+                }
+                KeyCode::Enter => {
+                    let name = name.clone();
+                    let value = value_state.input.clone();
+                    let return_to_list = *return_to_list;
+                    self.mode = if return_to_list {
+                        InputMode::ListSecrets
+                    } else {
+                        InputMode::Menu
+                    };
+                    self.handle_rotate(&name, &value).await?;
+                }
+                KeyCode::Esc => {
+                    self.mode = if *return_to_list {
+                        InputMode::ListSecrets
+                    } else {
+                        InputMode::Menu
+                    };
+                    self.message = None;
+                }
+                _ => {}
+            },
             InputMode::ConfirmDelete { name, selected_ok } => match key.code {
                 KeyCode::Left | KeyCode::Right | KeyCode::Tab => *selected_ok = !*selected_ok,
                 KeyCode::Enter if *selected_ok => {
@@ -626,7 +761,7 @@ impl App {
                 }
                 _ => {}
             },
-            InputMode::ResetPassword => match key.code {
+            InputMode::ResetEncryptionKey => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     crate::keychain::reset_keychain()?;
                     init_keychain()?;
@@ -785,6 +920,23 @@ impl App {
                     prompt_state: InputState::new(),
                 };
             }
+            MenuItem::Rotate if matches!(&self.mode, InputMode::ListSecrets) => {
+                if let Some(name) = self.selected_secret_name() {
+                    self.mode = InputMode::RotateSecret {
+                        name,
+                        value_state: InputState::new(),
+                        return_to_list: true,
+                    };
+                    self.message = None;
+                } else {
+                    self.set_message("Select a secret to rotate".to_string(), MessageType::Info);
+                }
+            }
+            MenuItem::Rotate => {
+                self.mode = InputMode::RotateSecretName {
+                    prompt_state: InputState::new(),
+                };
+            }
             MenuItem::Setup2FA => {
                 let secret = generate_secret();
                 let uri = get_provisioning_uri(&secret, "env-vault", "env-vault");
@@ -803,7 +955,7 @@ impl App {
                 };
             }
             MenuItem::Reset => {
-                self.mode = InputMode::ResetPassword;
+                self.mode = InputMode::ResetEncryptionKey;
             }
             MenuItem::Exit => return Ok(true),
         }
@@ -885,6 +1037,43 @@ impl App {
         Ok(())
     }
 
+    async fn handle_rotate(&mut self, name: &str, value: &str) -> Result<()> {
+        match get_key() {
+            Ok(key) => match crate::encryption::encrypt(value.as_bytes(), &key) {
+                Ok((encrypted_data, iv, tag)) => {
+                    match db::rotate_secret(name, &encrypted_data, &iv, &tag).await {
+                        Ok(true) => {
+                            self.set_message(
+                                format!("Secret '{}' rotated", name),
+                                MessageType::Success,
+                            );
+                            self.refresh_secrets().await;
+                        }
+                        Ok(false) => {
+                            self.set_message(
+                                format!("Secret '{}' not found", name),
+                                MessageType::Error,
+                            );
+                        }
+                        Err(error) => {
+                            tracing::error!("Failed to rotate secret: {}", error);
+                            self.set_message(format!("Failed: {}", error), MessageType::Error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::error!("Failed to encrypt replacement secret: {}", error);
+                    self.set_message(format!("Failed: {}", error), MessageType::Error);
+                }
+            },
+            Err(error) => {
+                tracing::error!("Failed to get key: {}", error);
+                self.set_message(format!("Failed: {}", error), MessageType::Error);
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_delete(&mut self, name: &str) -> Result<()> {
         if name.is_empty() {
             self.set_message(
@@ -914,6 +1103,24 @@ impl App {
         self.message_type = msg_type;
     }
 
+    fn show_pending_notices_after_login(&mut self, update_check_complete: bool) {
+        if !update_check_complete
+            || self.update_popup.is_some()
+            || matches!(&self.mode, InputMode::Login2FA { .. })
+        {
+            return;
+        }
+
+        let latest_version = self.pending_update.take();
+        let old_secret_count = std::mem::take(&mut self.pending_old_secret_count);
+        if latest_version.is_some() || old_secret_count > 0 {
+            self.update_popup = Some(UpdateNotice {
+                latest_version,
+                old_secret_count,
+            });
+        }
+    }
+
     fn draw(&self, frame: &mut ratatui::Frame) {
         let size = frame.size();
         if let InputMode::Setup2FA {
@@ -923,6 +1130,7 @@ impl App {
         } = &self.mode
         {
             self.draw_setup_2fa_qr(frame, size, qr_code);
+            self.draw_update_popup(frame, size);
             return;
         }
 
@@ -935,6 +1143,7 @@ impl App {
                 self.draw_message(frame, chunks[4], msg);
             }
             self.draw_footer(frame, chunks[5]);
+            self.draw_update_popup(frame, size);
             return;
         }
 
@@ -964,10 +1173,16 @@ impl App {
             InputMode::DeleteSecret { prompt_state } => {
                 self.draw_delete_input(frame, chunks[1], prompt_state)
             }
+            InputMode::RotateSecretName { prompt_state } => {
+                self.draw_rotate_name_input(frame, chunks[1], prompt_state)
+            }
+            InputMode::RotateSecret {
+                name, value_state, ..
+            } => self.draw_rotate_input(frame, chunks[1], name, value_state),
             InputMode::ConfirmDelete { name, selected_ok } => {
                 self.draw_delete_confirm(frame, chunks[1], name, *selected_ok)
             }
-            InputMode::ResetPassword => self.draw_reset_confirm(frame, chunks[1]),
+            InputMode::ResetEncryptionKey => self.draw_reset_confirm(frame, chunks[1]),
             InputMode::Login2FA { code_state, .. } => {
                 self.draw_code_input(frame, chunks[1], "Login - Enter 2FA Code", code_state)
             }
@@ -993,6 +1208,44 @@ impl App {
         }
 
         self.draw_footer(frame, chunks[3]);
+        self.draw_update_popup(frame, size);
+    }
+
+    fn draw_update_popup(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let Some(notice) = &self.update_popup else {
+            return;
+        };
+
+        let popup = centered_rect(70, 42, area);
+        frame.render_widget(Clear, popup);
+        let mut text = Vec::new();
+        if let Some(latest) = &notice.latest_version {
+            text.push(Line::from(format!(
+                "A newer version is available: v{latest}"
+            )));
+            text.push(Line::from(format!(
+                "Current version: v{}",
+                env!("CARGO_PKG_VERSION")
+            )));
+            text.push(Line::from("Update with: cargo install env-vault --force"));
+        }
+        if notice.old_secret_count > 0 {
+            text.push(Line::from(format!(
+                "Secrets older than 90 days: {}",
+                notice.old_secret_count
+            )));
+        }
+        text.push(Line::from("Press any key or click to dismiss."));
+        let message = Paragraph::new(text)
+            .block(
+                Block::default()
+                    .title("env-vault notices")
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(FG)),
+            )
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true });
+        frame.render_widget(message, popup);
     }
 
     fn draw_secret_list(&self, frame: &mut ratatui::Frame, search_area: Rect, list_area: Rect) {
@@ -1014,27 +1267,42 @@ impl App {
         frame.render_widget(search, search_area);
 
         let filtered = self.filtered_secrets();
-        let items: Vec<ListItem> = filtered
+        let now = Utc::now();
+        let rows: Vec<Row> = filtered
             .iter()
-            .map(|name| ListItem::new(Line::from(Span::raw(*name))))
+            .map(|(name, created_at)| {
+                let style = if is_older_than_ninety_days(created_at, &now) {
+                    Style::default().fg(ACCENT)
+                } else {
+                    Style::default().fg(FG)
+                };
+                Row::new(vec![
+                    Cell::from(name.as_str()),
+                    Cell::from(created_at.format("%Y-%m-%d").to_string()),
+                ])
+                .style(style)
+            })
             .collect();
         let title = if filtered.is_empty() {
             "Secrets (no matches)".to_string()
         } else {
             format!("Secrets ({}/{})", filtered.len(), self.secrets.len())
         };
-        let mut state = ListState::default();
-        state.select((!items.is_empty()).then_some(self.selected_secret));
-        let list = List::new(items)
+        let header = Row::new(vec![Cell::from("Name"), Cell::from("Date created")])
+            .style(Style::default().fg(FG).add_modifier(Modifier::BOLD));
+        let table = Table::new(rows, [Constraint::Min(1), Constraint::Length(12)])
+            .header(header)
             .block(
                 Block::default()
                     .title(title)
                     .borders(Borders::ALL)
                     .style(Style::default().fg(FG)),
             )
-            .highlight_style(Style::default().fg(HIGHLIGHT).add_modifier(Modifier::BOLD))
+            .highlight_style(Style::default().bg(HIGHLIGHT).add_modifier(Modifier::BOLD))
             .highlight_symbol("▶ ");
-        frame.render_stateful_widget(list, list_area, &mut state);
+        let mut state = TableState::default();
+        state.select((!filtered.is_empty()).then_some(self.selected_secret));
+        frame.render_stateful_widget(table, list_area, &mut state);
     }
 
     fn draw_menu_actions(&self, frame: &mut ratatui::Frame, area: Rect) {
@@ -1177,6 +1445,52 @@ impl App {
         .block(
             Block::default()
                 .title("Get Secret")
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FG)),
+        )
+        .wrap(Wrap { trim: true });
+
+        frame.render_widget(input_text, area);
+    }
+
+    fn draw_rotate_name_input(&self, frame: &mut ratatui::Frame, area: Rect, state: &InputState) {
+        let input_text = Paragraph::new(Line::from(vec![
+            Span::raw("Secret Name: "),
+            Span::styled(&state.input, Style::default().fg(HIGHLIGHT)),
+            Span::styled("_", Style::default().fg(SECONDARY)),
+        ]))
+        .block(
+            Block::default()
+                .title("Rotate Secret")
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FG)),
+        )
+        .wrap(Wrap { trim: true });
+
+        frame.render_widget(input_text, area);
+    }
+
+    fn draw_rotate_input(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        name: &str,
+        value_state: &InputState,
+    ) {
+        let input_text = Paragraph::new(vec![
+            Line::from(vec![
+                Span::raw("Name: "),
+                Span::styled(name, Style::default().fg(SECONDARY)),
+            ]),
+            Line::from(vec![
+                Span::raw("Replacement value: "),
+                Span::styled(&value_state.input, Style::default().fg(HIGHLIGHT)),
+                Span::styled("_", Style::default().fg(SECONDARY)),
+            ]),
+        ])
+        .block(
+            Block::default()
+                .title("Rotate Secret")
                 .borders(Borders::ALL)
                 .style(Style::default().fg(FG)),
         )
@@ -1373,12 +1687,15 @@ impl App {
             InputMode::ListSecrets => {
                 "Type to search  |  ↑↓ Select  |  ENTER View  |  TAB + number for menu  |  CTRL+C Exit"
             }
-            InputMode::GetSecret { .. } | InputMode::DeleteSecret { .. } => {
+            InputMode::GetSecret { .. }
+            | InputMode::DeleteSecret { .. }
+            | InputMode::RotateSecretName { .. } => {
                 "Type name  |  ENTER  |  ESC Cancel"
             }
+            InputMode::RotateSecret { .. } => "Type replacement value  |  ENTER Rotate  |  ESC Cancel",
             InputMode::ConfirmDelete { .. } => "←→/TAB Select  |  ENTER Confirm  |  ESC Cancel",
             InputMode::SetSecret { .. } => "Type  |  TAB  |  ENTER Save  |  ESC",
-            InputMode::ResetPassword => "y/n  |  ENTER  |  ESC",
+            InputMode::ResetEncryptionKey => "y/n  |  ENTER  |  ESC",
             InputMode::Login2FA { .. }
             | InputMode::Setup2FA { .. }
             | InputMode::Disable2FA { .. } => "Type 6-digit code  |  ENTER  |  ESC",
@@ -1396,6 +1713,32 @@ impl App {
     }
 }
 
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical_margin = (100 - percent_y) / 2;
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(vertical_margin),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage(100 - percent_y - vertical_margin),
+        ])
+        .split(area);
+
+    let horizontal_margin = (100 - percent_x) / 2;
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(horizontal_margin),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage(100 - percent_x - horizontal_margin),
+        ])
+        .split(vertical[1])[1]
+}
+
+fn is_older_than_ninety_days(created_at: &DateTime<Utc>, now: &DateTime<Utc>) -> bool {
+    now.signed_duration_since(*created_at) > ChronoDuration::days(90)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,14 +1754,104 @@ mod tests {
     #[test]
     fn secret_search_is_case_insensitive_and_selection_uses_filtered_names() {
         let mut app = App::new();
-        app.secrets = vec!["GitHub".to_string(), "AWS".to_string()];
+        let created_at = Utc::now();
+        app.secrets = vec![
+            ("GitHub".to_string(), created_at),
+            ("AWS".to_string(), created_at),
+        ];
         app.search_query = "git".to_string();
 
-        assert_eq!(app.filtered_secrets(), vec!["GitHub"]);
+        assert_eq!(
+            app.filtered_secrets()
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["GitHub"]
+        );
         assert_eq!(app.selected_secret_name().as_deref(), Some("GitHub"));
 
         app.search_query = "missing".to_string();
         assert!(app.filtered_secrets().is_empty());
         assert_eq!(app.selected_secret_name(), None);
+    }
+
+    #[test]
+    fn secrets_are_stale_only_when_older_than_ninety_days() {
+        let now = Utc::now();
+        let ninety_days_ago = now - ChronoDuration::days(90);
+        let older = ninety_days_ago - ChronoDuration::nanoseconds(1);
+
+        assert!(!is_older_than_ninety_days(&ninety_days_ago, &now));
+        assert!(is_older_than_ninety_days(&older, &now));
+    }
+
+    #[test]
+    fn counts_only_secrets_older_than_ninety_days() {
+        let mut app = App::new();
+        let now = Utc::now();
+        let ninety_days_ago = now - ChronoDuration::days(90);
+        app.secrets = vec![
+            (
+                "old".to_string(),
+                ninety_days_ago - ChronoDuration::seconds(1),
+            ),
+            ("recent".to_string(), ninety_days_ago),
+            ("new".to_string(), now),
+        ];
+
+        assert_eq!(app.secrets_older_than_ninety_days(&now), 1);
+    }
+
+    #[tokio::test]
+    async fn update_popup_waits_for_login_and_dismisses_on_key() {
+        let mut app = App::new();
+        app.mode = InputMode::Login2FA {
+            code_state: InputState::new(),
+            attempt_count: 0,
+        };
+        app.pending_update = Some("0.1.2".to_string());
+        app.pending_old_secret_count = 2;
+
+        app.show_pending_notices_after_login(true);
+        assert!(app.update_popup.is_none());
+
+        app.mode = InputMode::Menu;
+        app.show_pending_notices_after_login(false);
+        assert!(app.update_popup.is_none());
+
+        app.show_pending_notices_after_login(true);
+        assert_eq!(
+            app.update_popup,
+            Some(UpdateNotice {
+                latest_version: Some("0.1.2".to_string()),
+                old_secret_count: 2,
+            })
+        );
+
+        let should_exit = app
+            .handle_input(crossterm::event::KeyEvent::new(
+                KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .await
+            .unwrap();
+        assert!(!should_exit);
+        assert!(app.update_popup.is_none());
+    }
+
+    #[test]
+    fn age_warning_popup_shows_without_an_update() {
+        let mut app = App::new();
+        app.pending_old_secret_count = 3;
+
+        app.show_pending_notices_after_login(true);
+
+        assert_eq!(
+            app.update_popup,
+            Some(UpdateNotice {
+                latest_version: None,
+                old_secret_count: 3,
+            })
+        );
     }
 }

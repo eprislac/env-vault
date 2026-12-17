@@ -3,32 +3,13 @@
 use tempfile::tempdir;
 
 #[test]
-fn auto_install_runs_for_normal_use_but_not_management_commands() {
-    use crate::cli::{Cli, Commands, ServiceCommands};
-
-    assert!(crate::should_auto_install(&Cli { command: None }));
-    assert!(crate::should_auto_install(&Cli {
-        command: Some(Commands::Get {
-            name: "secret".to_string()
-        })
-    }));
-
-    for command in [
-        Commands::Install,
-        Commands::Init,
-        Commands::Uninstall { yes: false },
-        Commands::Source { shell: None },
-        Commands::Service {
-            action: ServiceCommands::Status,
-        },
-    ] {
-        assert!(!crate::should_auto_install(&Cli {
-            command: Some(command)
-        }));
-    }
-
+fn uninstall_skips_legacy_data_migration() {
+    use crate::cli::{Cli, Commands};
     assert!(!crate::should_migrate_legacy_data(&Cli {
         command: Some(Commands::Uninstall { yes: false })
+    }));
+    assert!(crate::should_migrate_legacy_data(&Cli {
+        command: Some(Commands::Init)
     }));
 }
 
@@ -161,6 +142,106 @@ fn test_cli_help() {
     // Test that --version works
     let result = Cli::try_parse_from(["env-vault", "--version"]);
     assert!(result.is_err(), "Version should exit");
+}
+
+#[test]
+fn removed_service_commands_are_not_available_from_the_cli() {
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    for args in [
+        vec!["env-vault", "service", "token"],
+        vec!["env-vault", "service", "status"],
+        vec!["env-vault", "install"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+
+#[test]
+fn rotate_command_is_available_from_the_cli() {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    let cli = Cli::try_parse_from(["env-vault", "rotate", "api_key"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Rotate { name }) if name == "api_key"
+    ));
+}
+
+#[tokio::test]
+async fn rotate_secret_replaces_value_and_resets_creation_date() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test_rotate.db");
+    crate::db::set_test_db_path(Some(db_path.clone()));
+    crate::db::ensure_db_initialized().await.unwrap();
+
+    let key = crate::encryption::generate_key();
+    let (old_data, old_iv, old_tag) = crate::encryption::encrypt(b"old value", &key).unwrap();
+    crate::db::insert_secret("api_key", &old_data, &old_iv, &old_tag)
+        .await
+        .unwrap();
+
+    let pool = crate::db::init_pool(&db_path).await.unwrap();
+    sqlx::query("UPDATE secrets SET created_at = '2000-01-01 00:00:00' WHERE name = ?")
+        .bind("api_key")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (new_data, new_iv, new_tag) = crate::encryption::encrypt(b"new value", &key).unwrap();
+    assert!(
+        crate::db::rotate_secret("api_key", &new_data, &new_iv, &new_tag)
+            .await
+            .unwrap()
+    );
+
+    let (encrypted, iv, tag, created_at) = crate::db::get_secret("api_key").await.unwrap().unwrap();
+    assert_eq!(
+        crate::encryption::decrypt(&encrypted, &iv, &tag, &key).unwrap(),
+        "new value"
+    );
+    assert!(created_at.timestamp() > 946_684_800);
+    assert_eq!(crate::db::list_secrets().await.unwrap().len(), 1);
+    crate::db::set_test_db_path(None);
+}
+
+#[tokio::test]
+async fn rotate_secret_missing_name_and_failed_insert_preserve_existing_secret() {
+    let temp_dir = tempdir().unwrap();
+    let db_path = temp_dir.path().join("test_rotate_rollback.db");
+    crate::db::set_test_db_path(Some(db_path.clone()));
+    crate::db::ensure_db_initialized().await.unwrap();
+
+    let (old_data, old_iv, old_tag) = (
+        b"old encrypted".as_slice(),
+        b"old iv".as_slice(),
+        b"old tag".as_slice(),
+    );
+    crate::db::insert_secret("api_key", old_data, old_iv, old_tag)
+        .await
+        .unwrap();
+    assert!(!crate::db::rotate_secret("missing", b"new", b"iv", b"tag")
+        .await
+        .unwrap());
+
+    let pool = crate::db::init_pool(&db_path).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_secret_insert BEFORE INSERT ON secrets BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(crate::db::rotate_secret("api_key", b"new", b"iv", b"tag")
+        .await
+        .is_err());
+
+    let (data, iv, tag, _) = crate::db::get_secret("api_key").await.unwrap().unwrap();
+    assert_eq!(data, old_data);
+    assert_eq!(iv, old_iv);
+    assert_eq!(tag, old_tag);
+    crate::db::set_test_db_path(None);
 }
 
 /// Test database operations with isolated database

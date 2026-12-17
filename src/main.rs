@@ -3,10 +3,11 @@ mod commands;
 mod db;
 mod encryption;
 mod keychain;
+mod legacy_service;
 mod logging;
-mod service;
 mod totp;
 mod tui;
+mod update_check;
 mod utils;
 
 #[cfg(test)]
@@ -20,33 +21,22 @@ use commands::Commands;
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let uninstalling = matches!(cli.command.as_ref(), Some(CliCommand::Uninstall { .. }));
+    if !uninstalling {
+        legacy_service::cleanup_legacy_service().await?;
+    }
+
     if should_migrate_legacy_data(&cli) {
         utils::migrate_legacy_data_dir()?;
     }
 
-    if !matches!(cli.command.as_ref(), Some(CliCommand::Uninstall { .. })) {
+    if !uninstalling {
         logging::init();
     }
 
-    if should_auto_install(&cli) {
-        service::ensure_service_installed().await?;
-    }
     Commands::run(cli).await
 }
 
 fn should_migrate_legacy_data(cli: &Cli) -> bool {
     !matches!(cli.command.as_ref(), Some(CliCommand::Uninstall { .. }))
-}
-
-fn should_auto_install(cli: &Cli) -> bool {
-    !matches!(
-        cli.command.as_ref(),
-        Some(
-            CliCommand::Install
-                | CliCommand::Init
-                | CliCommand::Uninstall { .. }
-                | CliCommand::Source { .. }
-                | CliCommand::Service { .. }
-        )
-    )
 }

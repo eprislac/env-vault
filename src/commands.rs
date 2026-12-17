@@ -8,19 +8,14 @@ pub use crate::cli::Commands;
 impl Commands {
     pub async fn run(cli: crate::cli::Cli) -> Result<()> {
         match cli.command {
-            Some(CliCommands::Install) => Self::install().await,
             Some(CliCommands::Init) => Self::init().await,
             Some(CliCommands::Get { name }) => Self::get(name).await,
             Some(CliCommands::Set { name, value }) => Self::set(name, value).await,
+            Some(CliCommands::Rotate { name }) => Self::rotate(name).await,
             Some(CliCommands::Delete { name }) => Self::delete(name).await,
             Some(CliCommands::List) => Self::list().await,
             Some(CliCommands::Reset) => Self::reset().await,
             Some(CliCommands::Uninstall { yes }) => Self::uninstall(yes).await,
-            Some(CliCommands::Service { action }) => match action {
-                crate::cli::ServiceCommands::Start { daemon } => Self::start_service(daemon).await,
-                crate::cli::ServiceCommands::Stop => Self::stop_service().await,
-                crate::cli::ServiceCommands::Status => Self::service_status().await,
-            },
             Some(CliCommands::Source { shell }) => Self::source(shell).await,
             None => {
                 // Default to TUI mode
@@ -43,22 +38,6 @@ impl Commands {
 
         println!("Initialized env-vault at {}", data_dir.display());
         Ok(())
-    }
-
-    pub async fn install() -> Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            Self::init().await?;
-            crate::service::install_service().await?;
-            println!("Env-Vault will start at login and stop at logout or restart.");
-            println!("Add shell helpers with: env-vault source");
-            Ok(())
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            anyhow::bail!("The login service installer is currently supported on macOS only");
-        }
     }
 
     pub async fn get(name: String) -> Result<()> {
@@ -94,6 +73,24 @@ impl Commands {
 
         println!("Secret '{}' saved successfully", name);
         Ok(())
+    }
+
+    pub async fn rotate(name: String) -> Result<()> {
+        crate::db::ensure_db_initialized().await?;
+
+        let value = rpassword::prompt_password("Enter replacement value: ")?;
+        if value.is_empty() {
+            anyhow::bail!("Replacement value cannot be empty");
+        }
+
+        let key = crate::keychain::get_key()?;
+        let (encrypted_data, iv, tag) = crate::encryption::encrypt(value.as_bytes(), &key)?;
+        if crate::db::rotate_secret(&name, &encrypted_data, &iv, &tag).await? {
+            println!("Secret '{}' rotated successfully", name);
+            Ok(())
+        } else {
+            anyhow::bail!("Secret '{}' not found", name)
+        }
     }
 
     pub async fn delete(name: String) -> Result<()> {
@@ -144,13 +141,13 @@ impl Commands {
                 return Ok(());
             }
 
-            let plan = crate::service::prepare_uninstall().await?;
+            let plan = crate::legacy_service::prepare_uninstall().await?;
             crate::utils::remove_app_data(&plan.data_roots)?;
             crate::keychain::remove_all_env_vault_entries()?;
-            crate::service::finish_uninstall(plan)?;
+            crate::legacy_service::finish_uninstall(plan)?;
 
             println!(
-                "Env-Vault data, Keychain entries, and LaunchAgents removed. \
+                "Env-Vault data, Keychain entries, and legacy LaunchAgents removed. \
                  Remove the binary with `cargo uninstall env-vault`."
             );
             println!("Remove any Env-Vault shell helper snippets from your shell configuration manually.");
@@ -162,18 +159,6 @@ impl Commands {
             let _ = yes;
             anyhow::bail!("Complete uninstall is currently supported on macOS only")
         }
-    }
-
-    pub async fn start_service(daemon: bool) -> Result<()> {
-        crate::service::start_service(daemon).await
-    }
-
-    pub async fn stop_service() -> Result<()> {
-        crate::service::stop_service().await
-    }
-
-    pub async fn service_status() -> Result<()> {
-        crate::service::service_status().await
     }
 
     pub async fn source(shell: Option<String>) -> Result<()> {

@@ -45,7 +45,6 @@ thiserror = "1.0"
 uuid = { version = "1.8", features = ["v4"] }
 rpassword = "7.3"
 hex = "0.4"
-daemonize = "0.5"
 qrcode = "0.14"
 urlencoding = "2.1"
 totp-lite = "2.0"
@@ -55,9 +54,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 
-# HTTP server for service mode
-axum = "0.7"
+# HTTP client for crates.io update checks
 reqwest = { version = "0.11", features = ["json"] }
+semver = "1.0"
 
 [dev-dependencies]
 tempfile = "3.10"

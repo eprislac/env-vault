@@ -85,7 +85,7 @@ pub async fn get_secret(name: &str) -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>,
     let db_path = get_db_path();
     let pool = init_pool(&db_path).await?;
 
-    debug!("Retrieving secret: {}", name);
+    debug!("Retrieving secret");
     let result = sqlx::query_as::<_, (Vec<u8>, Vec<u8>, Vec<u8>, DateTime<Utc>)>(
         "SELECT encrypted_data, iv, tag, created_at FROM secrets WHERE name = ?",
     )
@@ -94,8 +94,8 @@ pub async fn get_secret(name: &str) -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>,
     .await?;
 
     match &result {
-        Some(_) => debug!("Secret found: {}", name),
-        None => debug!("Secret not found: {}", name),
+        Some(_) => debug!("Secret found"),
+        None => debug!("Secret not found"),
     }
 
     Ok(result)
@@ -108,9 +108,8 @@ pub async fn insert_secret(name: &str, encrypted_data: &[u8], iv: &[u8], tag: &[
     let pool = init_pool(&db_path).await?;
 
     debug!(
-        "Inserting secret: {} ({} bytes encrypted)",
-        name,
-        encrypted_data.len()
+        "Inserting secret ({} bytes encrypted)",
+        encrypted_data.len(),
     );
     sqlx::query("INSERT INTO secrets (name, encrypted_data, iv, tag) VALUES (?, ?, ?, ?)")
         .bind(name)
@@ -120,12 +119,45 @@ pub async fn insert_secret(name: &str, encrypted_data: &[u8], iv: &[u8], tag: &[
         .execute(&pool)
         .await
         .map_err(|e| {
-            error!("Failed to insert secret {}: {}", name, e);
-            anyhow::anyhow!("Failed to insert secret {}: {}", name, e)
+            error!("Failed to insert secret: {}", e);
+            anyhow::anyhow!("Failed to insert secret: {}", e)
         })?;
 
-    info!("Successfully inserted secret: {}", name);
+    info!("Successfully inserted secret");
     Ok(())
+}
+
+pub async fn rotate_secret(
+    name: &str,
+    encrypted_data: &[u8],
+    iv: &[u8],
+    tag: &[u8],
+) -> Result<bool> {
+    ensure_db_initialized().await?;
+
+    let db_path = get_db_path();
+    let pool = init_pool(&db_path).await?;
+    let mut transaction = pool.begin().await?;
+
+    let deleted = sqlx::query("DELETE FROM secrets WHERE name = ?")
+        .bind(name)
+        .execute(&mut *transaction)
+        .await?;
+    if deleted.rows_affected() == 0 {
+        transaction.rollback().await?;
+        return Ok(false);
+    }
+
+    sqlx::query("INSERT INTO secrets (name, encrypted_data, iv, tag) VALUES (?, ?, ?, ?)")
+        .bind(name)
+        .bind(encrypted_data)
+        .bind(iv)
+        .bind(tag)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+
+    Ok(true)
 }
 
 pub async fn delete_secret(name: &str) -> Result<bool> {
