@@ -79,27 +79,22 @@ This opens an interactive menu with:
 - Press **CTRL+C** to exit
 - Press **ESC** to cancel input
 
-### Non-Interactive CLI Mode
+### Read-Only CLI Mode
 
-For scripting or automation, use direct commands:
+The CLI can retrieve and list secrets. Secret mutations are intentionally
+available only in the TUI, where configured 2FA is checked at login.
 
 ```bash
-# Store a secret
-env-vault set my_api_key "super_secret_password"
-
 # Retrieve a secret
 env-vault get my_api_key
 # Output: super_secret_password
 
 # List all secrets
 env-vault list
-
-# Delete a secret
-env-vault delete my_api_key
-
-# Rotate a secret (prompts for the replacement value without echoing it)
-env-vault rotate my_api_key
 ```
+
+Use the TUI to create, rotate, or delete secrets and to reset the encryption
+key.
 
 ## User Interface
 
@@ -190,19 +185,18 @@ CREATE TABLE secrets (
 
 ## Commands
 
-### Non-Interactive CLI
+### CLI Commands
 
 | Command | Description | Example |
 |---------|-------------|---------|
 | `init` | Initialize env-vault database and keychain | `env-vault init` |
-| `set` | Store a secret (non-interactive) | `env-vault set api_key "value"` |
-| `rotate` | Replace a secret value under the same name (prompts securely) | `env-vault rotate api_key` |
 | `get` | Retrieve a secret | `env-vault get api_key` |
 | `list` | List all secret names | `env-vault list` |
-| `delete` | Remove a secret | `env-vault delete api_key` |
-| `reset` | Delete the encryption key; existing secrets become unreadable | `env-vault reset` |
 | `uninstall` | Remove env-vault data, Keychain entries, and legacy login services | `env-vault uninstall` |
 | `source` | Output shell integration code for the current shell | `env-vault source` |
+
+Creating, rotating, deleting, and resetting secrets are available only in the
+TUI, which requires 2FA when it has been configured.
 
 ### Interactive TUI (Default)
 
@@ -224,11 +218,10 @@ Simply run `env-vault` without any command to launch the interactive menu.
 - **Protection**: Protected by OS-level security policies
 
 ### Reset behavior
-`env-vault reset` deletes the Keychain encryption key but leaves the encrypted
-database in place. Existing secret values cannot be recovered with a new key.
-Run `env-vault init` to create a fresh key for new secrets. The TUI reset action
-creates a replacement key immediately; neither reset path re-encrypts existing
-records.
+The TUI reset action deletes the Keychain encryption key but leaves the
+encrypted database in place. Existing secret values cannot be recovered with a
+new key. It creates a replacement key immediately; existing records are not
+re-encrypted.
 
 ### Update Check
 At TUI startup, env-vault makes a public request to crates.io for its latest
@@ -242,8 +235,8 @@ number of stored secrets older than 90 days.
 ### Best Practices
 1. Initialize env-vault on a secure, encrypted filesystem
 2. Regularly audit secrets with `List Secrets`
-3. Delete secrets when no longer needed
-4. Use `env-vault uninstall` to remove local data and Keychain entries when retiring an installation; `reset` only removes the encryption key.
+3. Use the TUI to delete secrets when no longer needed
+4. Use `env-vault uninstall` to remove local data and Keychain entries when retiring an installation; TUI reset only removes the encryption key.
 5. Keep macOS and Rust toolchain up to date
 
 ## Development
@@ -451,31 +444,30 @@ CREATE TABLE secrets (
 ```
 
 ### Key Features
-- **Fresh Key Fetching**: Every operation (`get`, `set`, `rotate`, `delete`) fetches the key fresh from Keychain
+- **Fresh Key Fetching**: Every secret operation fetches the key fresh from Keychain
 - **No Caching**: Eliminates risk of stale keys in memory
 - **Thread-Safe**: Keychain operations synchronized by macOS
 
 ## Commands
 
-### Basic Operations
+### CLI Commands
 
 | Command | Description | Example |
 |---------|-------------|---------|
 | `init` | Initialize env-vault database and keychain | `env-vault init` |
-| `set` | Store a secret (interactive or direct) | `env-vault set api_key "value"` |
-| `rotate` | Replace a secret value under the same name (prompts securely) | `env-vault rotate api_key` |
 | `get` | Retrieve a secret | `env-vault get api_key` |
 | `list` | List all secret names | `env-vault list` |
-| `delete` | Remove a secret | `env-vault delete api_key` |
 
 ### Advanced
 
 | Command | Description |
 |---------|-------------|
-| `reset` | Delete the encryption key; existing secrets become unreadable |
 | `uninstall` | Remove env-vault data, Keychain entries, and legacy login services |
 | `source` | Output shell integration code for the current shell |
 | `tui` | Launch interactive terminal UI |
+
+Use the TUI for all secret and encryption-key mutations. When configured, 2FA
+is checked on TUI login.
 
 ## Shell Integration
 
@@ -547,11 +539,10 @@ curl -H "Authorization: Bearer $(env-vault get api_token)" https://api.example.c
 - **Protection**: Protected by OS-level security policies
 
 ### Reset behavior
-`env-vault reset` deletes the Keychain encryption key but leaves the encrypted
-database in place. Existing secret values cannot be recovered with a new key.
-Run `env-vault init` to create a fresh key for new secrets. The TUI reset action
-creates a replacement key immediately; neither reset path re-encrypts existing
-records.
+The TUI reset action deletes the Keychain encryption key but leaves the
+encrypted database in place. Existing secret values cannot be recovered with a
+new key. It creates a replacement key immediately; existing records are not
+re-encrypted.
 
 ### Update Check
 At TUI startup, env-vault makes a public request to crates.io for its latest
@@ -565,8 +556,8 @@ number of stored secrets older than 90 days.
 ### Best Practices
 1. Initialize env-vault on a secure, encrypted filesystem
 2. Regularly audit secrets with `env-vault list`
-3. Delete secrets when no longer needed
-4. Use `env-vault uninstall` to remove local data and Keychain entries when retiring an installation; `reset` only removes the encryption key.
+3. Use the TUI to delete secrets when no longer needed
+4. Use `env-vault uninstall` to remove local data and Keychain entries when retiring an installation; TUI reset only removes the encryption key.
 5. Keep macOS and Rust toolchain up to date
 
 ## Development

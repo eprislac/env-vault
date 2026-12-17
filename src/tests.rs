@@ -159,15 +159,18 @@ fn removed_service_commands_are_not_available_from_the_cli() {
 }
 
 #[test]
-fn rotate_command_is_available_from_the_cli() {
-    use crate::cli::{Cli, Commands};
+fn secret_mutation_commands_are_not_available_from_the_cli() {
+    use crate::cli::Cli;
     use clap::Parser;
 
-    let cli = Cli::try_parse_from(["env-vault", "rotate", "api_key"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Some(Commands::Rotate { name }) if name == "api_key"
-    ));
+    for args in [
+        vec!["env-vault", "set", "api_key", "value"],
+        vec!["env-vault", "rotate", "api_key"],
+        vec!["env-vault", "delete", "api_key"],
+        vec!["env-vault", "reset"],
+    ] {
+        assert!(Cli::try_parse_from(args).is_err());
+    }
 }
 
 #[tokio::test]

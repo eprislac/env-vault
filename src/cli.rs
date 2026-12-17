@@ -20,31 +20,8 @@ pub enum Commands {
         name: String,
     },
 
-    /// Set a secret (non-interactive)
-    Set {
-        /// Name of the secret
-        name: String,
-        /// Value of the secret (optional, will prompt if not provided)
-        value: Option<String>,
-    },
-
-    /// Replace an existing secret value under the same name
-    Rotate {
-        /// Name of the secret to rotate
-        name: String,
-    },
-
-    /// Delete a secret (non-interactive)
-    Delete {
-        /// Name of the secret
-        name: String,
-    },
-
     /// List all secrets (non-interactive)
     List,
-
-    /// Delete the encryption key; existing secrets will become unreadable
-    Reset,
 
     /// Remove env-vault data, Keychain entries, and legacy login services
     Uninstall {

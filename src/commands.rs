@@ -10,11 +10,7 @@ impl Commands {
         match cli.command {
             Some(CliCommands::Init) => Self::init().await,
             Some(CliCommands::Get { name }) => Self::get(name).await,
-            Some(CliCommands::Set { name, value }) => Self::set(name, value).await,
-            Some(CliCommands::Rotate { name }) => Self::rotate(name).await,
-            Some(CliCommands::Delete { name }) => Self::delete(name).await,
             Some(CliCommands::List) => Self::list().await,
-            Some(CliCommands::Reset) => Self::reset().await,
             Some(CliCommands::Uninstall { yes }) => Self::uninstall(yes).await,
             Some(CliCommands::Source { shell }) => Self::source(shell).await,
             None => {
@@ -58,53 +54,6 @@ impl Commands {
         }
     }
 
-    pub async fn set(name: String, value: Option<String>) -> Result<()> {
-        crate::db::ensure_db_initialized().await?;
-
-        let value = match value {
-            Some(v) => v,
-            None => rpassword::prompt_password("Enter value: ")?,
-        };
-
-        let key = crate::keychain::get_key()?;
-        let (encrypted_data, iv, tag) = crate::encryption::encrypt(value.as_bytes(), &key)?;
-
-        crate::db::insert_secret(&name, &encrypted_data, &iv, &tag).await?;
-
-        println!("Secret '{}' saved successfully", name);
-        Ok(())
-    }
-
-    pub async fn rotate(name: String) -> Result<()> {
-        crate::db::ensure_db_initialized().await?;
-
-        let value = rpassword::prompt_password("Enter replacement value: ")?;
-        if value.is_empty() {
-            anyhow::bail!("Replacement value cannot be empty");
-        }
-
-        let key = crate::keychain::get_key()?;
-        let (encrypted_data, iv, tag) = crate::encryption::encrypt(value.as_bytes(), &key)?;
-        if crate::db::rotate_secret(&name, &encrypted_data, &iv, &tag).await? {
-            println!("Secret '{}' rotated successfully", name);
-            Ok(())
-        } else {
-            anyhow::bail!("Secret '{}' not found", name)
-        }
-    }
-
-    pub async fn delete(name: String) -> Result<()> {
-        crate::db::ensure_db_initialized().await?;
-
-        if crate::db::delete_secret(&name).await? {
-            println!("Secret '{}' deleted", name);
-        } else {
-            eprintln!("Secret '{}' not found", name);
-            std::process::exit(1);
-        }
-        Ok(())
-    }
-
     pub async fn list() -> Result<()> {
         crate::db::ensure_db_initialized().await?;
 
@@ -120,16 +69,6 @@ impl Commands {
                 );
             }
         }
-        Ok(())
-    }
-
-    pub async fn reset() -> Result<()> {
-        // Delete the key; existing database records remain encrypted with it.
-        crate::keychain::reset_keychain()?;
-        println!(
-            "Encryption key removed. Existing secrets can no longer be decrypted. \
-             Run `env-vault init` to create a fresh key."
-        );
         Ok(())
     }
 
@@ -199,18 +138,10 @@ fn shell_integration(shell: &str) -> Result<&'static str> {
     match shell {
         "bash" | "zsh" => Ok("# Env-Vault shell helpers\n\
                  env_vault_get() { env-vault get \"$1\"; }\n\
-                 env_vault_set() { env-vault set \"$1\" \"$2\"; }\n\
-                 env_vault_delete() { env-vault delete \"$1\"; }\n\
                  env_vault_list() { env-vault list; }\n"),
         "fish" => Ok("# Env-Vault shell helpers\n\
                  function env_vault_get\n\
                      env-vault get $argv[1]\n\
-                 end\n\
-                 function env_vault_set\n\
-                     env-vault set $argv[1] \"$argv[2]\"\n\
-                 end\n\
-                 function env_vault_delete\n\
-                     env-vault delete $argv[1]\n\
                  end\n\
                  function env_vault_list\n\
                      env-vault list\n\
@@ -228,12 +159,14 @@ mod tests {
 
     #[test]
     fn shell_integration_matches_requested_shell() {
-        assert!(shell_integration("zsh")
-            .unwrap()
-            .contains("env_vault_get()"));
-        assert!(shell_integration("fish")
-            .unwrap()
-            .contains("function env_vault_get"));
+        let zsh = shell_integration("zsh").unwrap();
+        let fish = shell_integration("fish").unwrap();
+        assert!(zsh.contains("env_vault_get()"));
+        assert!(fish.contains("function env_vault_get"));
+        assert!(!zsh.contains("env_vault_set"));
+        assert!(!zsh.contains("env_vault_delete"));
+        assert!(!fish.contains("function env_vault_set"));
+        assert!(!fish.contains("function env_vault_delete"));
         assert!(shell_integration("pwsh").is_err());
     }
 }

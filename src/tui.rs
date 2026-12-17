@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crate::db;
 use crate::keychain::{
-    get_key, get_totp_secret, has_totp_secret, init_keychain, remove_totp_secret, set_totp_secret,
+    get_key, get_totp_secret, init_keychain, remove_totp_secret, set_totp_secret,
 };
 use crate::totp::{generate_qr_code, generate_secret, get_provisioning_uri, verify_code};
 
@@ -267,8 +267,8 @@ impl App {
         self.refresh_secrets().await;
         self.pending_old_secret_count = self.secrets_older_than_ninety_days(&Utc::now());
 
-        // Check if 2FA is required
-        if has_totp_secret() {
+        // A missing TOTP entry means 2FA is not configured; Keychain errors abort startup.
+        if get_totp_secret()?.is_some() {
             self.mode = InputMode::Login2FA {
                 code_state: InputState::new(),
                 attempt_count: 0,
@@ -476,60 +476,51 @@ impl App {
             InputMode::Login2FA {
                 code_state,
                 attempt_count,
-            } => {
-                match key.code {
-                    KeyCode::Char(ch) if ch.is_ascii_digit() && code_state.input.len() < 6 => {
-                        code_state.add_char(ch);
-                    }
-                    KeyCode::Backspace => {
-                        code_state.remove_char();
-                    }
-                    KeyCode::Enter => {
-                        if code_state.input.len() == 6 {
-                            if let Ok(secret) = get_totp_secret() {
-                                match verify_code(&secret, &code_state.input) {
-                                    Ok(true) => {
-                                        self.twofa_verified = true;
-                                        self.mode = InputMode::Menu;
-                                        self.message =
-                                            Some("2FA verified successfully!".to_string());
-                                        self.message_type = MessageType::Success;
-                                    }
-                                    Ok(false) => {
-                                        *attempt_count += 1;
-                                        if *attempt_count >= 3 {
-                                            self.message = Some(
-                                                "Too many failed attempts. Exiting.".to_string(),
-                                            );
-                                            self.message_type = MessageType::Error;
-                                            return Ok(true);
-                                        }
-                                        self.message = Some("Invalid code. Try again.".to_string());
-                                        self.message_type = MessageType::Error;
-                                        code_state.input.clear();
-                                    }
-                                    Err(e) => {
-                                        self.message = Some(format!("Error: {}", e));
-                                        self.message_type = MessageType::Error;
-                                        code_state.input.clear();
-                                    }
-                                }
-                            } else {
-                                // No secret in keychain, bypass 2FA
+            } => match key.code {
+                KeyCode::Char(ch) if ch.is_ascii_digit() && code_state.input.len() < 6 => {
+                    code_state.add_char(ch);
+                }
+                KeyCode::Backspace => {
+                    code_state.remove_char();
+                }
+                KeyCode::Enter => {
+                    if code_state.input.len() == 6 {
+                        let stored_secret = get_totp_secret()?;
+                        match verify_login_code(stored_secret.as_deref(), &code_state.input) {
+                            Ok(true) => {
                                 self.twofa_verified = true;
                                 self.mode = InputMode::Menu;
+                                self.message = Some("2FA verified successfully!".to_string());
+                                self.message_type = MessageType::Success;
                             }
-                        } else {
-                            self.message = Some("Code must be 6 digits".to_string());
-                            self.message_type = MessageType::Error;
+                            Ok(false) => {
+                                *attempt_count += 1;
+                                if *attempt_count >= 3 {
+                                    self.message =
+                                        Some("Too many failed attempts. Exiting.".to_string());
+                                    self.message_type = MessageType::Error;
+                                    return Ok(true);
+                                }
+                                self.message = Some("Invalid code. Try again.".to_string());
+                                self.message_type = MessageType::Error;
+                                code_state.input.clear();
+                            }
+                            Err(e) => {
+                                self.message = Some(format!("Error: {}", e));
+                                self.message_type = MessageType::Error;
+                                code_state.input.clear();
+                            }
                         }
+                    } else {
+                        self.message = Some("Code must be 6 digits".to_string());
+                        self.message_type = MessageType::Error;
                     }
-                    KeyCode::Esc => {
-                        return Ok(true);
-                    }
-                    _ => {}
                 }
-            }
+                KeyCode::Esc => {
+                    return Ok(true);
+                }
+                _ => {}
+            },
             InputMode::Menu => match key.code {
                 KeyCode::Up => self.selected_menu = self.selected_menu.prev(),
                 KeyCode::Down => self.selected_menu = self.selected_menu.next(),
@@ -839,8 +830,8 @@ impl App {
                 }
                 KeyCode::Enter => {
                     if code_state.input.len() == 6 {
-                        if let Ok(secret) = get_totp_secret() {
-                            match verify_code(&secret, &code_state.input) {
+                        match get_totp_secret()? {
+                            Some(secret) => match verify_code(&secret, &code_state.input) {
                                 Ok(true) => {
                                     if let Err(e) = remove_totp_secret() {
                                         self.message =
@@ -864,11 +855,12 @@ impl App {
                                     self.message_type = MessageType::Error;
                                     code_state.input.clear();
                                 }
+                            },
+                            None => {
+                                self.message = Some("2FA is not configured".to_string());
+                                self.message_type = MessageType::Error;
+                                self.mode = InputMode::Menu;
                             }
-                        } else {
-                            self.message = Some("2FA is not configured".to_string());
-                            self.message_type = MessageType::Error;
-                            self.mode = InputMode::Menu;
                         }
                     } else {
                         self.message = Some("Code must be 6 digits".to_string());
@@ -1713,6 +1705,13 @@ impl App {
     }
 }
 
+fn verify_login_code(secret: Option<&str>, code: &str) -> Result<bool> {
+    let secret = secret.ok_or_else(|| {
+        anyhow::anyhow!("2FA is no longer configured; refusing to bypass verification")
+    })?;
+    verify_code(secret, code)
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let vertical_margin = (100 - percent_y) / 2;
     let vertical = Layout::default()
@@ -1749,6 +1748,11 @@ mod tests {
 
         assert!(matches!(&app.mode, InputMode::ListSecrets));
         assert!(app.search_focused);
+    }
+
+    #[test]
+    fn login_rejects_missing_totp_secret_instead_of_bypassing_verification() {
+        assert!(verify_login_code(None, "123456").is_err());
     }
 
     #[test]

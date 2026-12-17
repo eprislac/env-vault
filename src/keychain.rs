@@ -139,21 +139,18 @@ pub fn get_password_from_user(prompt: &str) -> Result<String> {
     Ok(rpassword::prompt_password(prompt)?)
 }
 
-/// Check if 2FA is set up
-pub fn has_totp_secret() -> bool {
-    if let Ok(entry) = Entry::new(SERVICE_2FA, "env-vault") {
-        entry.get_password().is_ok()
-    } else {
-        false
-    }
+/// Get TOTP secret from keychain
+pub fn get_totp_secret() -> Result<Option<String>> {
+    let entry = Entry::new(SERVICE_2FA, "env-vault")?;
+    get_optional_password(&entry)
 }
 
-/// Get TOTP secret from keychain
-pub fn get_totp_secret() -> Result<String> {
-    let entry = Entry::new(SERVICE_2FA, "env-vault")?;
-    entry
-        .get_password()
-        .map_err(|e| anyhow::anyhow!("Failed to get TOTP secret: {}", e))
+fn get_optional_password(entry: &Entry) -> Result<Option<String>> {
+    match entry.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(anyhow::anyhow!("Failed to get TOTP secret: {}", error)),
+    }
 }
 
 /// Set TOTP secret in keychain
@@ -174,6 +171,21 @@ pub fn remove_totp_secret() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_keychain_read_distinguishes_missing_entries() {
+        let entry = Entry::new("env-vault-test-optional-totp", "test-user").unwrap();
+        let _ = entry.delete_credential();
+
+        assert_eq!(get_optional_password(&entry).unwrap(), None);
+
+        entry.set_password("test-totp-secret").unwrap();
+        assert_eq!(
+            get_optional_password(&entry).unwrap(),
+            Some("test-totp-secret".to_string())
+        );
+        entry.delete_credential().unwrap();
+    }
 
     #[test]
     fn deleting_keychain_entry_is_idempotent() {
