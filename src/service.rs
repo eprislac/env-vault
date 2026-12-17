@@ -1,227 +1,683 @@
 use anyhow::Result;
 use axum::{
-    extract::State,
+    extract::Path,
     http::StatusCode,
-    response::IntoResponse,
-    routing::{get, post},
-    Json, Router,
+    response::Json,
+    routing::{delete, get, post},
+    Router,
 };
-use std::net::SocketAddr;
-use tokio::signal;
-use tracing::{info, warn};
+use daemonize::Daemonize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tracing::{error, info, warn};
 
-use crate::db;
-use crate::encryption;
-use crate::keychain;
+const SERVICE_PORT: u16 = 54321;
+const SERVICE_ADDR: &str = "127.0.0.1";
 
-type AppState = std::sync::Arc<crate::db::DbPool>;
+#[derive(Serialize, Deserialize)]
+struct SecretRequest {
+    name: String,
+    value: Option<String>,
+}
 
-pub async fn start_service() -> Result<()> {
-    info!("Starting envault service on 127.0.0.1:54321");
-    
-    // Ensure database is initialized
+#[derive(Serialize, Deserialize)]
+struct SecretResponse {
+    success: bool,
+    data: Option<String>,
+    error: Option<String>,
+}
+
+struct AppState {
+    #[allow(dead_code)]
+    running: Mutex<bool>,
+}
+
+fn get_pid_file() -> PathBuf {
+    crate::utils::get_data_dir().join("envault.pid")
+}
+
+fn get_log_file() -> PathBuf {
+    crate::utils::get_data_dir().join("service.log")
+}
+
+pub async fn start_service(daemon: bool) -> Result<()> {
     crate::db::ensure_db_initialized().await?;
-    
-    // Initialize keychain
     crate::keychain::init_keychain()?;
-    
-    // Create database pool
-    let data_dir = crate::utils::get_data_dir();
-    let db_path = data_dir.join("secrets.db");
-    let pool = crate::db::init_pool(&db_path).await?;
-    let state = std::sync::Arc::new(pool);
-    
-    // Build router
+
+    if daemon {
+        info!(
+            "Starting service in daemon mode on {}:{}",
+            SERVICE_ADDR, SERVICE_PORT
+        );
+        daemonize_service()?;
+    } else {
+        info!("Starting service on {}:{}", SERVICE_ADDR, SERVICE_PORT);
+        write_foreground_pid()?;
+    }
+
+    let result = run_service().await;
+    if !daemon {
+        remove_foreground_pid()?;
+    }
+    result
+}
+
+pub async fn install_service() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+
+        const LABEL: &str = "com.envault.service";
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+        let launch_agents = home.join("Library").join("LaunchAgents");
+        fs::create_dir_all(&launch_agents)?;
+
+        let data_dir = crate::utils::get_data_dir();
+        fs::create_dir_all(&data_dir)?;
+
+        let executable = std::env::current_exe()?.canonicalize()?;
+        let plist_path = launch_agents.join(format!("{LABEL}.plist"));
+        let plist = launch_agent_plist(&executable, &data_dir, &home);
+        fs::write(&plist_path, plist)?;
+
+        let uid = Command::new("id").arg("-u").output()?;
+        if !uid.status.success() {
+            anyhow::bail!(
+                "Could not determine current user ID: {}",
+                String::from_utf8_lossy(&uid.stderr).trim()
+            );
+        }
+        let domain = format!("gui/{}", String::from_utf8_lossy(&uid.stdout).trim());
+        let target = format!("{domain}/{LABEL}");
+        let loaded = Command::new("launchctl")
+            .arg("print")
+            .arg(&target)
+            .output()?;
+
+        let was_loaded = loaded.status.success();
+        if was_loaded {
+            let unloaded = Command::new("launchctl")
+                .arg("bootout")
+                .arg(&target)
+                .output()?;
+            if !unloaded.status.success() {
+                anyhow::bail!(
+                    "Could not unload existing envault LaunchAgent: {}",
+                    String::from_utf8_lossy(&unloaded.stderr).trim()
+                );
+            }
+        }
+
+        if get_pid_file().exists() {
+            if was_loaded {
+                fs::remove_file(get_pid_file())?;
+            } else {
+                stop_service().await?;
+            }
+        }
+
+        let loaded = Command::new("launchctl")
+            .arg("bootstrap")
+            .arg(&domain)
+            .arg(&plist_path)
+            .output()?;
+        if !loaded.status.success() {
+            anyhow::bail!(
+                "Could not load envault LaunchAgent: {}",
+                String::from_utf8_lossy(&loaded.stderr).trim()
+            );
+        }
+
+        let mut healthy = false;
+        let mut last_error = None;
+        for _ in 0..300 {
+            match query_health().await {
+                Ok(true) => {
+                    healthy = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(error) => last_error = Some(error),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
+        if !healthy {
+            let state = Command::new("launchctl")
+                .arg("print")
+                .arg(&target)
+                .output()?;
+            let health_error = last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "health endpoint did not become ready".to_string());
+            let launchctl_details = if state.status.success() {
+                String::from_utf8_lossy(&state.stdout)
+                    .lines()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                String::from_utf8_lossy(&state.stderr).trim().to_string()
+            };
+            anyhow::bail!(
+                "Envault LaunchAgent loaded but service did not become healthy within 60 seconds: \
+                 {health_error}. \
+                 Check {} and {}. launchctl: {}",
+                data_dir.join("envault.log").display(),
+                data_dir.join("service-error.log").display(),
+                launchctl_details
+            );
+        }
+
+        println!(
+            "Installed and verified envault LaunchAgent at {}",
+            plist_path.display()
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        anyhow::bail!("The login service installer is currently supported on macOS only");
+    }
+}
+
+pub async fn ensure_service_installed() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(query_health().await, Ok(true)) {
+            return Ok(());
+        }
+
+        install_service().await
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+fn launch_agent_plist(
+    executable: &std::path::Path,
+    data_dir: &std::path::Path,
+    home: &std::path::Path,
+) -> String {
+    let executable = xml_escape(&executable.to_string_lossy());
+    let stdout = xml_escape(&data_dir.join("service.log").to_string_lossy());
+    let stderr = xml_escape(&data_dir.join("service-error.log").to_string_lossy());
+    let home = xml_escape(&home.to_string_lossy());
+    let data_root = xml_escape(&data_dir.parent().unwrap_or(data_dir).to_string_lossy());
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.envault.service</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{executable}</string>
+        <string>service</string>
+        <string>start</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>{home}</string>
+        <key>XDG_DATA_HOME</key>
+        <string>{data_root}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{stdout}</string>
+    <key>StandardErrorPath</key>
+    <string>{stderr}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn write_foreground_pid() -> Result<()> {
+    let pid_file = get_pid_file();
+    if let Some(parent) = pid_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(pid_file, std::process::id().to_string())?;
+    Ok(())
+}
+
+fn remove_foreground_pid() -> Result<()> {
+    let pid_file = get_pid_file();
+    if pid_file.exists() {
+        let pid = fs::read_to_string(&pid_file)?;
+        if pid.trim() == std::process::id().to_string() {
+            fs::remove_file(pid_file)?;
+        }
+    }
+    Ok(())
+}
+
+fn daemonize_service() -> Result<()> {
+    let pid_file = get_pid_file();
+    let log_file = get_log_file();
+
+    // Ensure parent directories exist
+    if let Some(parent) = pid_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let daemonize = Daemonize::new()
+        .pid_file(&pid_file)
+        .chown_pid_file(true)
+        .stdout(fs::File::create(&log_file)?)
+        .stderr(fs::File::create(&log_file)?);
+
+    match daemonize.start() {
+        Ok(_) => {
+            println!(
+                "Service started in background (PID: {}, Log: {})",
+                pid_file.display(),
+                log_file.display()
+            );
+            info!("Service daemonized successfully");
+            Ok(())
+        }
+        Err(e) => {
+            error!("Failed to daemonize service: {}", e);
+            Err(anyhow::anyhow!("Failed to daemonize service: {}", e))
+        }
+    }
+}
+
+async fn run_service() -> Result<()> {
+    let state = Arc::new(AppState {
+        running: Mutex::new(true),
+    });
+
     let app = Router::new()
         .route("/healthz", get(healthz))
-        .route("/get", post(get_secret))
+        .route("/get/:name", get(get_secret))
         .route("/set", post(set_secret))
-        .route("/delete", post(delete_secret))
-        .route("/list", get(list_secrets_handler))
+        .route("/list", get(list_secrets))
+        .route("/delete/:name", delete(delete_secret))
         .with_state(state);
-    
-    // Start server
-    let addr = SocketAddr::from(([127, 0, 0, 1], 54321));
-    info!("Server listening on {}", addr);
-    
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    
+
+    let listener =
+        tokio::net::TcpListener::bind(format!("{}:{}", SERVICE_ADDR, SERVICE_PORT)).await?;
+
+    info!("Service listening on {}:{}", SERVICE_ADDR, SERVICE_PORT);
+
+    axum::serve(listener, app).await?;
+
     Ok(())
 }
 
 pub async fn stop_service() -> Result<()> {
-    // TODO: Implement service stop logic
-    warn!("Service stop not implemented yet");
+    let pid_file = get_pid_file();
+
+    if !pid_file.exists() {
+        warn!("No PID file found at {}", pid_file.display());
+        println!("Service is not running (no PID file found)");
+        return Ok(());
+    }
+
+    // Read the PID from the file
+    let pid_str = fs::read_to_string(&pid_file)?;
+    let pid: u32 = pid_str.trim().parse()?;
+
+    info!("Stopping service with PID: {}", pid);
+
+    // Send SIGTERM to the process
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .output()?;
+        println!("Sent SIGTERM to service (PID: {})", pid);
+    }
+
+    // Remove the PID file
+    fs::remove_file(&pid_file)?;
+    info!("Service stopped successfully");
+
     Ok(())
 }
 
 pub async fn service_status() -> Result<()> {
-    // TODO: Implement service status check
-    warn!("Service status check not implemented yet");
+    let pid_file = get_pid_file();
+
+    if !pid_file.exists() {
+        println!("Service: NOT RUNNING (no PID file found)");
+        info!("Service status check: not running");
+        return Ok(());
+    }
+
+    let pid_str = fs::read_to_string(&pid_file)?;
+    let pid: u32 = pid_str.trim().parse()?;
+
+    // Check if process is actually running
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+        let output = Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .output()?;
+
+        if output.status.success() {
+            println!("Service: RUNNING (PID: {})", pid);
+            println!("Address: {}:{}", SERVICE_ADDR, SERVICE_PORT);
+
+            // Try to query the healthz endpoint
+            match query_health().await {
+                Ok(healthy) => {
+                    if healthy {
+                        println!("Status: ✅ HEALTHY");
+                    } else {
+                        println!("Status: ⚠️  UNHEALTHY");
+                    }
+                }
+                Err(_) => {
+                    println!("Status: ⚠️  UNREACHABLE");
+                }
+            }
+            info!("Service status check: running (PID: {})", pid);
+        } else {
+            println!("Service: DEAD (stale PID file)");
+            println!("Cleaning up stale PID file...");
+            fs::remove_file(&pid_file)?;
+            info!("Service status check: dead/stale");
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        println!(
+            "Service: RUNNING (PID: {}) [status check limited on this platform]",
+            pid
+        );
+    }
+
     Ok(())
 }
 
-async fn healthz() -> impl IntoResponse {
-    StatusCode::OK
+async fn query_health() -> Result<bool> {
+    let url = format!("http://{}:{}/healthz", SERVICE_ADDR, SERVICE_PORT);
+    let client = reqwest::Client::new();
+    let response = client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await?;
+    Ok(response.status().is_success())
 }
 
-async fn get_secret(
-    State(_pool): State<AppState>,
-    Json(payload): Json<GetRequest>,
-) -> impl IntoResponse {
-    match db::get_secret(&payload.name).await {
-        Ok(Some((encrypted_data, iv, tag, _created_at))) => {
-            match keychain::get_key() {
-                Ok(key) => {
-                    match encryption::decrypt(&encrypted_data, &iv, &tag, &key) {
-                        Ok(plaintext) => Json(GetResponse {
+// Handler functions
+async fn healthz() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({"status": "healthy", "version": "0.1.0"})),
+    )
+}
+
+async fn get_secret(Path(name): Path<String>) -> (StatusCode, Json<SecretResponse>) {
+    match crate::db::get_secret(&name).await {
+        Ok(Some((encrypted_data, iv, tag, _))) => match crate::keychain::get_key() {
+            Ok(key) => match crate::encryption::decrypt(&encrypted_data, &iv, &tag, &key) {
+                Ok(plaintext) => {
+                    info!("Retrieved secret: {}", name);
+                    (
+                        StatusCode::OK,
+                        Json(SecretResponse {
                             success: true,
-                            plaintext,
+                            data: Some(plaintext),
                             error: None,
                         }),
-                        Err(e) => Json(GetResponse {
+                    )
+                }
+                Err(e) => {
+                    error!("Decryption failed for secret {}: {}", name, e);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(SecretResponse {
                             success: false,
-                            plaintext: String::new(),
+                            data: None,
                             error: Some(format!("Decryption failed: {}", e)),
                         }),
-                    }
+                    )
                 }
-                Err(e) => Json(GetResponse {
-                    success: false,
-                    plaintext: String::new(),
-                    error: Some(format!("Failed to get key: {}", e)),
-                }),
-            }
-        }
-        Ok(None) => Json(GetResponse {
-            success: false,
-            plaintext: String::new(),
-            error: Some(format!("Secret '{}' not found", payload.name)),
-        }),
-        Err(e) => Json(GetResponse {
-            success: false,
-            plaintext: String::new(),
-            error: Some(format!("Database error: {}", e)),
-        }),
-    }
-}
-
-async fn set_secret(
-    State(_pool): State<AppState>,
-    Json(payload): Json<SetRequest>,
-) -> impl IntoResponse {
-    match keychain::get_key() {
-        Ok(key) => {
-            let (encrypted_data, iv, tag) = match encryption::encrypt(payload.value.as_bytes(), &key) {
-                Ok(result) => result,
-                Err(e) => {
-                    return Json(SetResponse {
+            },
+            Err(e) => {
+                error!("Failed to get encryption key: {}", e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(SecretResponse {
                         success: false,
-                        error: Some(format!("Encryption failed: {}", e)),
-                    });
-                }
-            };
-            
-            match db::insert_secret(&payload.name, &encrypted_data, &iv, &tag).await {
-                Ok(()) => Json(SetResponse {
-                    success: true,
-                    error: None,
-                }),
-                Err(e) => Json(SetResponse {
+                        data: None,
+                        error: Some(format!("Failed to get encryption key: {}", e)),
+                    }),
+                )
+            }
+        },
+        Ok(None) => {
+            info!("Secret not found: {}", name);
+            (
+                StatusCode::NOT_FOUND,
+                Json(SecretResponse {
                     success: false,
+                    data: None,
+                    error: Some(format!("Secret '{}' not found", name)),
+                }),
+            )
+        }
+        Err(e) => {
+            error!("Database error retrieving secret {}: {}", name, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(SecretResponse {
+                    success: false,
+                    data: None,
                     error: Some(format!("Database error: {}", e)),
                 }),
-            }
+            )
         }
-        Err(e) => Json(SetResponse {
-            success: false,
-            error: Some(format!("Failed to get key: {}", e)),
-        }),
     }
 }
 
-async fn delete_secret(
-    State(_pool): State<AppState>,
-    Json(payload): Json<DeleteRequest>,
-) -> impl IntoResponse {
-    match db::delete_secret(&payload.name).await {
-        Ok(true) => Json(DeleteResponse {
-            success: true,
-            error: None,
-        }),
-        Ok(false) => Json(DeleteResponse {
-            success: false,
-            error: Some(format!("Secret '{}' not found", payload.name)),
-        }),
-        Err(e) => Json(DeleteResponse {
-            success: false,
-            error: Some(format!("Database error: {}", e)),
-        }),
+async fn set_secret(Json(payload): Json<SecretRequest>) -> (StatusCode, Json<SecretResponse>) {
+    if payload.name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SecretResponse {
+                success: false,
+                data: None,
+                error: Some("Secret name cannot be empty".to_string()),
+            }),
+        );
+    }
+
+    let value = payload.value.unwrap_or_default();
+
+    match crate::keychain::get_key() {
+        Ok(key) => match crate::encryption::encrypt(value.as_bytes(), &key) {
+            Ok((encrypted_data, iv, tag)) => {
+                match crate::db::insert_secret(&payload.name, &encrypted_data, &iv, &tag).await {
+                    Ok(_) => {
+                        info!("Set secret: {}", payload.name);
+                        (
+                            StatusCode::OK,
+                            Json(SecretResponse {
+                                success: true,
+                                data: Some(format!("Secret '{}' saved", payload.name)),
+                                error: None,
+                            }),
+                        )
+                    }
+                    Err(e) => {
+                        error!("Failed to save secret {}: {}", payload.name, e);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(SecretResponse {
+                                success: false,
+                                data: None,
+                                error: Some(format!("Failed to save secret: {}", e)),
+                            }),
+                        )
+                    }
+                }
+            }
+            Err(e) => {
+                error!("Encryption failed: {}", e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(SecretResponse {
+                        success: false,
+                        data: None,
+                        error: Some(format!("Encryption failed: {}", e)),
+                    }),
+                )
+            }
+        },
+        Err(e) => {
+            error!("Failed to get encryption key: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(SecretResponse {
+                    success: false,
+                    data: None,
+                    error: Some(format!("Failed to get encryption key: {}", e)),
+                }),
+            )
+        }
     }
 }
 
-async fn list_secrets_handler(State(_pool): State<AppState>) -> impl IntoResponse {
-    match db::list_secrets().await {
-        Ok(secrets) => Json(ListResponse {
-            success: true,
-            secrets: secrets.into_iter().map(|(name, _)| (name, String::new())).collect(),
-            error: None,
-        }),
-        Err(e) => Json(ListResponse {
-            success: false,
-            secrets: vec![],
-            error: Some(format!("Database error: {}", e)),
-        }),
+async fn list_secrets() -> (StatusCode, Json<serde_json::Value>) {
+    match crate::db::list_secrets().await {
+        Ok(secrets) => {
+            let secret_names: Vec<String> = secrets.into_iter().map(|(name, _)| name).collect();
+            info!("Listed {} secrets", secret_names.len());
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "success": true,
+                    "count": secret_names.len(),
+                    "secrets": secret_names
+                })),
+            )
+        }
+        Err(e) => {
+            error!("Failed to list secrets: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "success": false,
+                    "error": format!("Failed to list secrets: {}", e)
+                })),
+            )
+        }
     }
 }
 
-async fn shutdown_signal() {
-    signal::ctrl_c()
-        .await
-        .expect("Failed to install Ctrl+C handler");
+async fn delete_secret(Path(name): Path<String>) -> (StatusCode, Json<SecretResponse>) {
+    match crate::db::delete_secret(&name).await {
+        Ok(true) => {
+            info!("Deleted secret: {}", name);
+            (
+                StatusCode::OK,
+                Json(SecretResponse {
+                    success: true,
+                    data: Some(format!("Secret '{}' deleted", name)),
+                    error: None,
+                }),
+            )
+        }
+        Ok(false) => {
+            info!("Secret not found for deletion: {}", name);
+            (
+                StatusCode::NOT_FOUND,
+                Json(SecretResponse {
+                    success: false,
+                    data: None,
+                    error: Some(format!("Secret '{}' not found", name)),
+                }),
+            )
+        }
+        Err(e) => {
+            error!("Failed to delete secret {}: {}", name, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(SecretResponse {
+                    success: false,
+                    data: None,
+                    error: Some(format!("Failed to delete secret: {}", e)),
+                }),
+            )
+        }
+    }
 }
 
-#[derive(serde::Deserialize)]
-struct GetRequest {
-    name: String,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(serde::Serialize)]
-struct GetResponse {
-    success: bool,
-    plaintext: String,
-    error: Option<String>,
-}
+    #[test]
+    fn launch_agent_escapes_paths_and_starts_service_at_login() {
+        let plist = launch_agent_plist(
+            std::path::Path::new("/Applications/Envault & Tools/envault"),
+            std::path::Path::new("/Users/test/.local/share/envault"),
+            std::path::Path::new("/Users/test"),
+        );
 
-#[derive(serde::Deserialize)]
-struct SetRequest {
-    name: String,
-    value: String,
-}
+        assert!(plist.contains("/Applications/Envault &amp; Tools/envault"));
+        assert!(plist.contains(
+            "<key>XDG_DATA_HOME</key>\n        <string>/Users/test/.local/share</string>"
+        ));
+        assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(plist.contains("<string>service</string>\n        <string>start</string>"));
+    }
 
-#[derive(serde::Serialize)]
-struct SetResponse {
-    success: bool,
-    error: Option<String>,
-}
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_agent_plist_is_valid_macos_property_list() {
+        let plist = launch_agent_plist(
+            std::path::Path::new("/usr/local/bin/envault"),
+            std::path::Path::new("/Users/test/.local/share/envault"),
+            std::path::Path::new("/Users/test"),
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), plist).unwrap();
 
-#[derive(serde::Deserialize)]
-struct DeleteRequest {
-    name: String,
-}
-
-#[derive(serde::Serialize)]
-struct DeleteResponse {
-    success: bool,
-    error: Option<String>,
-}
-
-#[derive(serde::Serialize)]
-struct ListResponse {
-    success: bool,
-    secrets: Vec<(String, String)>,
-    error: Option<String>,
+        let output = std::process::Command::new("plutil")
+            .arg("-lint")
+            .arg(file.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "plutil rejected the generated agent: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

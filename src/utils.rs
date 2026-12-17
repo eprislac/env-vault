@@ -9,6 +9,6 @@ pub fn get_data_dir() -> PathBuf {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
             Path::new(&home).join(".local").join("share")
         });
-    
-    data_dir.join("envault-2")
+
+    data_dir.join("envault")
 }

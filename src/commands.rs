@@ -8,6 +8,7 @@ pub use crate::cli::Commands;
 impl Commands {
     pub async fn run(cli: crate::cli::Cli) -> Result<()> {
         match cli.command {
+            Some(CliCommands::Install) => Self::install().await,
             Some(CliCommands::Init) => Self::init().await,
             Some(CliCommands::Get { name }) => Self::get(name).await,
             Some(CliCommands::Set { name, value }) => Self::set(name, value).await,
@@ -15,38 +16,53 @@ impl Commands {
             Some(CliCommands::List) => Self::list().await,
             Some(CliCommands::Reset) => Self::reset().await,
             Some(CliCommands::Service { action }) => match action {
-                crate::cli::ServiceCommands::Start => Self::start_service().await,
+                crate::cli::ServiceCommands::Start { daemon } => Self::start_service(daemon).await,
                 crate::cli::ServiceCommands::Stop => Self::stop_service().await,
                 crate::cli::ServiceCommands::Status => Self::service_status().await,
             },
             Some(CliCommands::Source { shell }) => Self::source(shell).await,
-            Some(CliCommands::Tui) => Self::run_tui().await,
             None => {
-                eprintln!("No command provided. Use --help for usage information.");
-                Ok(())
+                // Default to TUI mode
+                Self::run_tui().await
             }
         }
     }
 
     pub async fn init() -> Result<()> {
         let data_dir = get_data_dir();
-        
+
         // Create data directory
         std::fs::create_dir_all(&data_dir)?;
-        
+
         // Initialize database
-        crate::db::init_db(&data_dir).await?;
-        
+        crate::db::ensure_db_initialized().await?;
+
         // Initialize keychain entry
         crate::keychain::init_keychain()?;
-        
+
         println!("Initialized envault at {}", data_dir.display());
         Ok(())
     }
 
+    pub async fn install() -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            Self::init().await?;
+            crate::service::install_service().await?;
+            println!("Envault will start at login and stop at logout or restart.");
+            println!("Add shell helpers with: envault source");
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            anyhow::bail!("The login service installer is currently supported on macOS only");
+        }
+    }
+
     pub async fn get(name: String) -> Result<()> {
         crate::db::ensure_db_initialized().await?;
-        
+
         let secret = crate::db::get_secret(&name).await?;
         match secret {
             Some((encrypted_data, iv, tag, _created_at)) => {
@@ -64,26 +80,24 @@ impl Commands {
 
     pub async fn set(name: String, value: Option<String>) -> Result<()> {
         crate::db::ensure_db_initialized().await?;
-        
+
         let value = match value {
             Some(v) => v,
-            None => {
-                rpassword::prompt_password("Enter value: ")?
-            }
+            None => rpassword::prompt_password("Enter value: ")?,
         };
-        
+
         let key = crate::keychain::get_key()?;
         let (encrypted_data, iv, tag) = crate::encryption::encrypt(value.as_bytes(), &key)?;
-        
+
         crate::db::insert_secret(&name, &encrypted_data, &iv, &tag).await?;
-        
+
         println!("Secret '{}' saved successfully", name);
         Ok(())
     }
 
     pub async fn delete(name: String) -> Result<()> {
         crate::db::ensure_db_initialized().await?;
-        
+
         if crate::db::delete_secret(&name).await? {
             println!("Secret '{}' deleted", name);
         } else {
@@ -95,13 +109,17 @@ impl Commands {
 
     pub async fn list() -> Result<()> {
         crate::db::ensure_db_initialized().await?;
-        
+
         let secrets = crate::db::list_secrets().await?;
         if secrets.is_empty() {
             println!("No secrets found");
         } else {
             for (name, created_at) in secrets {
-                println!("{} (created: {})", name, created_at.format("%Y-%m-%d %H:%M:%S"));
+                println!(
+                    "{} (created: {})",
+                    name,
+                    created_at.format("%Y-%m-%d %H:%M:%S")
+                );
             }
         }
         Ok(())
@@ -114,8 +132,8 @@ impl Commands {
         Ok(())
     }
 
-    pub async fn start_service() -> Result<()> {
-        crate::service::start_service().await
+    pub async fn start_service(daemon: bool) -> Result<()> {
+        crate::service::start_service(daemon).await
     }
 
     pub async fn stop_service() -> Result<()> {
@@ -126,24 +144,62 @@ impl Commands {
         crate::service::service_status().await
     }
 
-    pub async fn source(_shell: Option<String>) -> Result<()> {
-        // Output shell function for the source command
-        println!("# Add to your shell config (bash/zsh)");
-        println!("envault() {{");
-        println!("    local cmd=\"$1\"");
-        println!("    shift");
-        println!("    case \"$cmd\" in");
-        println!("        get) envault-bin get \"$1\" ;;");
-        println!("        set) envault-bin set \"$1\" \"$2\" ;;");
-        println!("        delete) envault-bin delete \"$1\" ;;");
-        println!("        list) envault-bin list ;;");
-        println!("        *) envault-bin \"$@\" ;;");
-        println!("    esac");
-        println!("}}");
+    pub async fn source(shell: Option<String>) -> Result<()> {
+        let shell = shell
+            .or_else(|| std::env::var("SHELL").ok())
+            .and_then(|shell| {
+                std::path::Path::new(&shell)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .ok_or_else(|| anyhow::anyhow!("Specify a shell: envault source bash|zsh|fish"))?;
+
+        print!("{}", shell_integration(&shell)?);
         Ok(())
     }
 
     pub async fn run_tui() -> Result<()> {
         crate::tui::run().await
+    }
+}
+
+fn shell_integration(shell: &str) -> Result<&'static str> {
+    match shell {
+        "bash" | "zsh" => Ok("# Envault shell helpers\n\
+                 envault_get() { envault get \"$1\"; }\n\
+                 envault_set() { envault set \"$1\" \"$2\"; }\n\
+                 envault_delete() { envault delete \"$1\"; }\n\
+                 envault_list() { envault list; }\n"),
+        "fish" => Ok("# Envault shell helpers\n\
+                 function envault_get\n\
+                     envault get $argv[1]\n\
+                 end\n\
+                 function envault_set\n\
+                     envault set $argv[1] \"$argv[2]\"\n\
+                 end\n\
+                 function envault_delete\n\
+                     envault delete $argv[1]\n\
+                 end\n\
+                 function envault_list\n\
+                     envault list\n\
+                 end\n"),
+        _ => anyhow::bail!(
+            "Unsupported shell '{}'. Supported shells: bash, zsh, fish",
+            shell
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_integration_matches_requested_shell() {
+        assert!(shell_integration("zsh").unwrap().contains("envault_get()"));
+        assert!(shell_integration("fish")
+            .unwrap()
+            .contains("function envault_get"));
+        assert!(shell_integration("pwsh").is_err());
     }
 }

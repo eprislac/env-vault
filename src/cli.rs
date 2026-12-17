@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(name = "envault")]
 #[command(about = "A local HashiCorp-Vault-style tool for encrypted secrets")]
 #[command(version = "0.1.0")]
@@ -9,18 +9,21 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Initialize envault and install its login service
+    Install,
+
     /// Initialize envault
     Init,
 
-    /// Get a secret
+    /// Get a secret (non-interactive)
     Get {
         /// Name of the secret
         name: String,
     },
 
-    /// Set a secret
+    /// Set a secret (non-interactive)
     Set {
         /// Name of the secret
         name: String,
@@ -28,13 +31,13 @@ pub enum Commands {
         value: Option<String>,
     },
 
-    /// Delete a secret
+    /// Delete a secret (non-interactive)
     Delete {
         /// Name of the secret
         name: String,
     },
 
-    /// List all secrets
+    /// List all secrets (non-interactive)
     List,
 
     /// Reset keychain entry
@@ -46,20 +49,21 @@ pub enum Commands {
         action: ServiceCommands,
     },
 
-    /// Source shell commands
+    /// Print helper functions for the current shell
     Source {
-        /// Shell type (bash, zsh, fish)
+        /// Shell type (bash, zsh, fish; defaults to $SHELL)
         shell: Option<String>,
     },
-
-    /// Run TUI mode
-    Tui,
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Debug)]
 pub enum ServiceCommands {
     /// Start the service
-    Start,
+    Start {
+        /// Daemonize the service (run in background)
+        #[arg(short, long)]
+        daemon: bool,
+    },
     /// Stop the service
     Stop,
     /// Check service status

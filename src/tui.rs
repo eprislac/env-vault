@@ -1,459 +1,1423 @@
 use anyhow::Result;
 use chrono::Local;
 use crossterm::{
-    event::{self, DisableMouseCapture, Event, KeyCode},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, MouseButton, MouseEvent,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
-    Frame, Terminal,
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    Terminal,
 };
-use std::{io, time::Duration};
+use std::io;
+use std::time::Duration;
 
-use crate::keychain::{get_key, get_password_from_user, init_keychain};
 use crate::db;
+use crate::keychain::{
+    get_key, get_totp_secret, has_totp_secret, init_keychain, remove_totp_secret, set_totp_secret,
+};
+use crate::totp::{generate_qr_code, generate_secret, get_provisioning_uri, verify_code};
+
+// Gruvbox colors
+const FG: Color = Color::Rgb(235, 219, 178);
+const ACCENT: Color = Color::Rgb(251, 73, 52); // Red
+const HIGHLIGHT: Color = Color::Rgb(184, 187, 38); // Green
+const SECONDARY: Color = Color::Rgb(131, 165, 152); // Aqua
+const SUBTLE: Color = Color::Rgb(168, 153, 132); // Gray
 
 pub async fn run() -> Result<()> {
-    // Initialize keychain first
+    // Initialize keychain
     init_keychain()?;
-    
+
     // Set up terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, DisableMouseCapture)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    
+
     // Hide cursor
     execute!(terminal.backend_mut(), crossterm::cursor::Hide)?;
-    
-    let mut app = App::new();
-    let result = app.run(&mut terminal).await;
-    
+
+    let result = App::new().run(&mut terminal).await;
+
     // Restore terminal
     execute!(terminal.backend_mut(), crossterm::cursor::Show)?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     disable_raw_mode()?;
-    
+
     result
 }
 
-struct App {
-    mode: AppMode,
-    secrets: Vec<String>,
-    selected_secret: usize,
-    input: String,
-    message: Option<String>,
-    password_attempts: u32,
-    show_password: bool,
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MenuItem {
+    Get = 0,
+    Set = 1,
+    List = 2,
+    Delete = 3,
+    Setup2FA = 4,
+    Disable2FA = 5,
+    Reset = 6,
+    Exit = 7,
 }
-#[derive(PartialEq)]
-enum AppMode {
+
+impl MenuItem {
+    fn all() -> [Self; 8] {
+        [
+            MenuItem::Get,
+            MenuItem::Set,
+            MenuItem::List,
+            MenuItem::Delete,
+            MenuItem::Setup2FA,
+            MenuItem::Disable2FA,
+            MenuItem::Reset,
+            MenuItem::Exit,
+        ]
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            MenuItem::Get => "Get Secret",
+            MenuItem::Set => "Set Secret",
+            MenuItem::List => "List Secrets",
+            MenuItem::Delete => "Delete Secret",
+            MenuItem::Setup2FA => "Setup 2FA",
+            MenuItem::Disable2FA => "Disable 2FA",
+            MenuItem::Reset => "Reset Password",
+            MenuItem::Exit => "Exit",
+        }
+    }
+
+    fn description(&self) -> &'static str {
+        match self {
+            MenuItem::Get => "Retrieve and display a secret",
+            MenuItem::Set => "Create or update a secret",
+            MenuItem::List => "Show all stored secrets",
+            MenuItem::Delete => "Remove a secret",
+            MenuItem::Setup2FA => "Enable two-factor authentication",
+            MenuItem::Disable2FA => "Disable two-factor authentication",
+            MenuItem::Reset => "Reset master password",
+            MenuItem::Exit => "Exit envault",
+        }
+    }
+
+    fn number(&self) -> usize {
+        *self as usize
+    }
+
+    fn from_number(n: usize) -> Option<Self> {
+        match n {
+            0 => Some(MenuItem::Get),
+            1 => Some(MenuItem::Set),
+            2 => Some(MenuItem::List),
+            3 => Some(MenuItem::Delete),
+            4 => Some(MenuItem::Setup2FA),
+            5 => Some(MenuItem::Disable2FA),
+            6 => Some(MenuItem::Reset),
+            7 => Some(MenuItem::Exit),
+            _ => None,
+        }
+    }
+
+    fn next(&self) -> Self {
+        let next_num = (self.number() + 1) % MenuItem::all().len();
+        MenuItem::from_number(next_num).unwrap()
+    }
+
+    fn prev(&self) -> Self {
+        let prev_num = if self.number() == 0 {
+            MenuItem::all().len() - 1
+        } else {
+            self.number() - 1
+        };
+        MenuItem::from_number(prev_num).unwrap()
+    }
+}
+
+#[derive(Debug)]
+enum InputMode {
+    Login2FA {
+        code_state: InputState,
+        attempt_count: u8,
+    },
     Menu,
-    Get,
-    Set,
-    Delete,
-    Forgot,
-    Change,
-    TwoFA,
-    SetPassword,
+    ListSecrets,
+    GetSecret {
+        prompt_state: InputState,
+    },
+    SetSecret {
+        name_state: InputState,
+        value_state: InputState,
+        value_focused: bool,
+    },
+    DeleteSecret {
+        prompt_state: InputState,
+    },
+    ConfirmDelete {
+        name: String,
+        selected_ok: bool,
+    },
+    Setup2FA {
+        code_state: InputState,
+        secret: String,
+        qr_code: String,
+        confirming: bool,
+    },
+    Disable2FA {
+        code_state: InputState,
+    },
+    ResetPassword,
+}
+
+#[derive(Debug, Clone)]
+struct InputState {
+    input: String,
+}
+
+impl InputState {
+    fn new() -> Self {
+        Self {
+            input: String::new(),
+        }
+    }
+
+    fn add_char(&mut self, ch: char) {
+        self.input.push(ch);
+    }
+
+    fn remove_char(&mut self) {
+        self.input.pop();
+    }
+}
+
+pub struct App {
+    selected_menu: MenuItem,
+    mode: InputMode,
+    secrets: Vec<String>,
+    search_query: String,
+    selected_secret: usize,
+    search_focused: bool,
+    message: Option<String>,
+    message_type: MessageType,
+    twofa_verified: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MessageType {
+    Info,
+    Success,
+    Error,
 }
 
 impl App {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            mode: AppMode::Menu,
+            selected_menu: MenuItem::List,
+            mode: InputMode::ListSecrets,
             secrets: Vec::new(),
+            search_query: String::new(),
             selected_secret: 0,
-            input: String::new(),
+            search_focused: true,
             message: None,
-            password_attempts: 0,
-            show_password: false,
+            message_type: MessageType::Info,
+            twofa_verified: false,
         }
     }
-    
-    async fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+
+    pub async fn run(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    ) -> Result<()> {
+        self.refresh_secrets().await;
+
+        // Check if 2FA is required
+        if has_totp_secret() {
+            self.mode = InputMode::Login2FA {
+                code_state: InputState::new(),
+                attempt_count: 0,
+            };
+        }
+
         loop {
-            // Draw UI
             terminal.draw(|frame| self.draw(frame))?;
-            
-            // Handle input
+
             if event::poll(Duration::from_millis(100))? {
-                if let Event::Key(key) = event::read()? {
-                    match self.mode {
-                        AppMode::Menu => {
-                            if let Some(action) = self.handle_menu_key(key) {
-                                match action {
-                                    MenuAction::Get => {
-                                        if !self.verify_password(terminal).await? {
-                                            continue;
-                                        }
-                                        self.mode = AppMode::Get;
-                                        self.message = Some("Enter secret name:".to_string());
-                                    }
-                                    MenuAction::Set => {
-                                        if !self.verify_password(terminal).await? {
-                                            continue;
-                                        }
-                                        self.mode = AppMode::Set;
-                                        self.message = Some("Enter secret name:".to_string());
-                                    }
-                                    MenuAction::Delete => {
-                                        if !self.verify_password(terminal).await? {
-                                            continue;
-                                        }
-                                        self.mode = AppMode::Delete;
-                                        self.message = Some("Enter secret name:".to_string());
-                                    }
-                                    MenuAction::Forgot => {
-                                        if !self.verify_password(terminal).await? {
-                                            continue;
-                                        }
-                                        self.mode = AppMode::Forgot;
-                                        self.message = Some("Enter secret name:".to_string());
-                                    }
-                                    MenuAction::Change => {
-                                        self.mode = AppMode::Change;
-                                        self.message = Some("Enter new password:".to_string());
-                                    }
-                                    MenuAction::TwoFA => {
-                                        self.mode = AppMode::TwoFA;
-                                        self.message = Some("Enter 2FA code:".to_string());
-                                    }
-                                    MenuAction::Quit => return Ok(()),
-                                }
-                            }
+                match event::read()? {
+                    Event::Key(key) => {
+                        if self.handle_input(key).await? {
+                            return Ok(());
                         }
-                        AppMode::Get => {
-                            if let Some(action) = self.handle_input_key(key) {
-                                match action {
-                                    InputAction::Submit => {
-                                        if !self.input.is_empty() {
-                                            let input = self.input.clone();
-                                            self.handle_get(&input, terminal).await?;
-                                        }
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                    }
-                                    InputAction::Cancel => {
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                        self.message = None;
-                                    }
-                                }
-                            }
+                    }
+
+                    Event::Mouse(mouse) => {
+                        if self.handle_mouse(mouse, terminal.size()?).await? {
+                            return Ok(());
                         }
-                        AppMode::Set => {
-                            if let Some(action) = self.handle_input_key(key) {
-                                match action {
-                                    InputAction::Submit => {
-                                        if !self.input.is_empty() {
-                                            self.mode = AppMode::SetPassword;
-                                            self.input.clear();
-                                        }
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                        self.message = Some("Secret saved!".to_string());
-                                    }
-                                    InputAction::Cancel => {
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                        self.message = None;
-                                    }
-                                }
-                            }
-                        }
-                        AppMode::Delete => {
-                            if let Some(action) = self.handle_input_key(key) {
-                                match action {
-                                    InputAction::Submit => {
-                                        if !self.input.is_empty() {
-                                            let input = self.input.clone();
-                                            self.handle_delete(&input).await?;
-                                        }
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                    }
-                                    InputAction::Cancel => {
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                        self.message = None;
-                                    }
-                                }
-                            }
-                        }
-                        AppMode::Forgot => {
-                            if let Some(action) = self.handle_input_key(key) {
-                                match action {
-                                    InputAction::Submit => {
-                                        if !self.input.is_empty() {
-                                            let input = self.input.clone();
-                                            self.handle_forgot(&input).await?;
-                                        }
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                    }
-                                    InputAction::Cancel => {
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                        self.message = None;
-                                    }
-                                }
-                            }
-                        }
-                        AppMode::Change => {
-                            if let Some(action) = self.handle_input_key(key) {
-                                match action {
-                                    InputAction::Submit => {
-                                        self.handle_change_password().await?;
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                    }
-                                    InputAction::Cancel => {
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                        self.message = None;
-                                    }
-                                }
-                            }
-                        }
-                        AppMode::TwoFA => {
-                            if let Some(action) = self.handle_input_key(key) {
-                                match action {
-                                    InputAction::Submit => {
-                                        self.handle_2fa().await?;
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                    }
-                                    InputAction::Cancel => {
-                                        self.mode = AppMode::Menu;
-                                        self.input.clear();
-                                        self.message = None;
-                                    }
-                                }
-                            }
-                        }
-                        AppMode::SetPassword => {
-                            // Prompt for password
-                            let password = get_password_from_user("Enter secret value: ")?;
-                            db::insert_secret(&self.input, password.as_bytes(), &[], &[]).await?;
-                            self.mode = AppMode::Menu;
-                            self.input.clear();
-                            self.message = Some("Secret saved!".to_string());
-                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    async fn refresh_secrets(&mut self) {
+        match db::list_secrets().await {
+            Ok(secrets) => {
+                self.secrets = secrets.into_iter().map(|(name, _)| name).collect();
+                let filtered_len = self.filtered_secrets().len();
+                if filtered_len == 0 {
+                    self.selected_secret = 0;
+                } else {
+                    self.selected_secret = self.selected_secret.min(filtered_len - 1);
+                }
+            }
+            Err(error) => {
+                tracing::error!("Failed to list: {}", error);
+                self.secrets.clear();
+                self.selected_secret = 0;
+                self.set_message(format!("Error: {}", error), MessageType::Error);
+            }
+        }
+    }
+
+    fn filtered_secrets(&self) -> Vec<&str> {
+        let query = self.search_query.to_lowercase();
+        self.secrets
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    fn selected_secret_name(&self) -> Option<String> {
+        self.filtered_secrets()
+            .get(self.selected_secret)
+            .map(|name| (*name).to_string())
+    }
+
+    fn list_layout(size: Rect) -> Vec<Rect> {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Min(4),
+                Constraint::Length(2),
+                Constraint::Length(3),
+                Constraint::Length(2),
+            ])
+            .split(size)
+            .to_vec()
+    }
+
+    async fn handle_mouse(&mut self, mouse: MouseEvent, size: Rect) -> Result<bool> {
+        if mouse.kind != event::MouseEventKind::Down(MouseButton::Left) {
+            return Ok(false);
+        }
+
+        let mut confirm_selection = None;
+        match &self.mode {
+            InputMode::ListSecrets => {
+                let chunks = Self::list_layout(size);
+                if chunks[1].contains(ratatui::layout::Position::new(mouse.column, mouse.row)) {
+                    self.search_focused = true;
+                } else if chunks[2]
+                    .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                {
+                    self.search_focused = false;
+                    let visible_rows = chunks[2].height.saturating_sub(2).max(1) as usize;
+                    let offset = self
+                        .selected_secret
+                        .saturating_sub(visible_rows.saturating_sub(1));
+                    let row = offset + mouse.row.saturating_sub(chunks[2].y + 1) as usize;
+                    if row < self.filtered_secrets().len() {
+                        self.selected_secret = row;
+                    }
+                } else if chunks[3]
+                    .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                {
+                    self.search_focused = false;
+                    let column = (usize::from(mouse.column - chunks[3].x) * 4
+                        / usize::from(chunks[3].width.max(1)))
+                    .min(3);
+                    let row = mouse.row - chunks[3].y;
+                    let number = usize::from(row) * 4 + column;
+                    if let Some(item) = MenuItem::from_number(number) {
+                        return self.activate_menu_item(item).await;
                     }
                 }
             }
-            
-            // Refresh secrets list
-            if matches!(self.mode, AppMode::Menu) {
-                self.secrets = db::list_secrets().await?.into_iter().map(|(name, _)| name).collect();
+            InputMode::Menu => {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(3),
+                        Constraint::Min(10),
+                        Constraint::Length(4),
+                        Constraint::Length(2),
+                    ])
+                    .split(size);
+                if chunks[1].contains(ratatui::layout::Position::new(mouse.column, mouse.row)) {
+                    let row = mouse.row.saturating_sub(chunks[1].y + 1) as usize;
+                    if let Some(item) = MenuItem::all().get(row).copied() {
+                        self.selected_menu = item;
+                        return self.activate_menu_item(item).await;
+                    }
+                }
+            }
+            InputMode::ConfirmDelete { .. } => {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(3),
+                        Constraint::Min(10),
+                        Constraint::Length(4),
+                        Constraint::Length(2),
+                    ])
+                    .split(size);
+                if chunks[1].contains(ratatui::layout::Position::new(mouse.column, mouse.row)) {
+                    confirm_selection = Some(mouse.column < chunks[1].x + chunks[1].width / 2);
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(selected_ok) = confirm_selection {
+            if let InputMode::ConfirmDelete {
+                selected_ok: current,
+                ..
+            } = &mut self.mode
+            {
+                *current = selected_ok;
             }
         }
+
+        Ok(false)
     }
-    
-    fn draw(&self, frame: &mut Frame<'_>) {
-        let chunks = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(3),
-        ])
-        .split(frame.size());
-        
-        // Header
-        let header = Paragraph::new(Line::from(vec![
-            Span::raw("envault v0.1.0"),
-            Span::raw(" "),
-            Span::styled(
-                format!(" {}", Local::now().format("%Y-%m-%d %H:%M:%S")),
-                Style::default().fg(Color::Gray),
-            ),
-        ]));
-        frame.render_widget(header, chunks[0]);
-        
-        // Main content
-        match &self.mode {
-            AppMode::Menu => {
-                self.draw_menu(frame, chunks[1]);
+
+    async fn handle_input(&mut self, key: event::KeyEvent) -> Result<bool> {
+        use crossterm::event::KeyModifiers;
+
+        match &mut self.mode {
+            InputMode::Login2FA {
+                code_state,
+                attempt_count,
+            } => {
+                match key.code {
+                    KeyCode::Char(ch) if ch.is_ascii_digit() && code_state.input.len() < 6 => {
+                        code_state.add_char(ch);
+                    }
+                    KeyCode::Backspace => {
+                        code_state.remove_char();
+                    }
+                    KeyCode::Enter => {
+                        if code_state.input.len() == 6 {
+                            if let Ok(secret) = get_totp_secret() {
+                                match verify_code(&secret, &code_state.input) {
+                                    Ok(true) => {
+                                        self.twofa_verified = true;
+                                        self.mode = InputMode::Menu;
+                                        self.message =
+                                            Some("2FA verified successfully!".to_string());
+                                        self.message_type = MessageType::Success;
+                                    }
+                                    Ok(false) => {
+                                        *attempt_count += 1;
+                                        if *attempt_count >= 3 {
+                                            self.message = Some(
+                                                "Too many failed attempts. Exiting.".to_string(),
+                                            );
+                                            self.message_type = MessageType::Error;
+                                            return Ok(true);
+                                        }
+                                        self.message = Some("Invalid code. Try again.".to_string());
+                                        self.message_type = MessageType::Error;
+                                        code_state.input.clear();
+                                    }
+                                    Err(e) => {
+                                        self.message = Some(format!("Error: {}", e));
+                                        self.message_type = MessageType::Error;
+                                        code_state.input.clear();
+                                    }
+                                }
+                            } else {
+                                // No secret in keychain, bypass 2FA
+                                self.twofa_verified = true;
+                                self.mode = InputMode::Menu;
+                            }
+                        } else {
+                            self.message = Some("Code must be 6 digits".to_string());
+                            self.message_type = MessageType::Error;
+                        }
+                    }
+                    KeyCode::Esc => {
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
             }
-            AppMode::Get | AppMode::Set | AppMode::Delete | AppMode::Forgot => {
-                self.draw_input(frame, chunks[1]);
+            InputMode::Menu => match key.code {
+                KeyCode::Up => self.selected_menu = self.selected_menu.prev(),
+                KeyCode::Down => self.selected_menu = self.selected_menu.next(),
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if self.activate_menu_item(self.selected_menu).await? {
+                        return Ok(true);
+                    }
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(true);
+                }
+                _ => {}
+            },
+            InputMode::ListSecrets => match key.code {
+                KeyCode::Tab => self.search_focused = false,
+                KeyCode::BackTab => self.search_focused = true,
+                KeyCode::Up => {
+                    self.search_focused = false;
+                    self.selected_secret = self.selected_secret.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    self.search_focused = false;
+                    let count = self.filtered_secrets().len();
+                    if count > 0 {
+                        self.selected_secret = (self.selected_secret + 1).min(count - 1);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(name) = self.selected_secret_name() {
+                        self.search_focused = false;
+                        self.handle_get(&name).await?;
+                    } else {
+                        self.set_message("No matching secrets".to_string(), MessageType::Info);
+                    }
+                }
+                KeyCode::Esc => {
+                    self.mode = InputMode::Menu;
+                    self.search_focused = false;
+                }
+                KeyCode::Backspace if self.search_focused => {
+                    self.search_query.pop();
+                    self.selected_secret = 0;
+                    self.message = None;
+                }
+                KeyCode::Char(ch)
+                    if self.search_focused && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    self.search_query.push(ch);
+                    self.selected_secret = 0;
+                    self.message = None;
+                }
+                KeyCode::Char(ch) if !self.search_focused && ch.is_ascii_digit() => {
+                    if let Some(item) = ch
+                        .to_digit(10)
+                        .and_then(|n| MenuItem::from_number(n as usize))
+                    {
+                        if self.activate_menu_item(item).await? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(true);
+                }
+                _ => {}
+            },
+            InputMode::GetSecret { prompt_state } => match key.code {
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    prompt_state.add_char(ch);
+                }
+                KeyCode::Backspace => {
+                    prompt_state.remove_char();
+                }
+                KeyCode::Enter => {
+                    let name = prompt_state.input.clone();
+                    self.handle_get(&name).await?;
+                    self.mode = InputMode::Menu;
+                }
+                KeyCode::Esc => {
+                    self.mode = InputMode::Menu;
+                    self.message = None;
+                }
+                _ => {}
+            },
+            InputMode::SetSecret {
+                name_state,
+                value_state,
+                value_focused,
+            } => match key.code {
+                KeyCode::Tab => {
+                    *value_focused = !*value_focused;
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if *value_focused {
+                        value_state.add_char(ch);
+                    } else {
+                        name_state.add_char(ch);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if *value_focused {
+                        value_state.remove_char();
+                    } else {
+                        name_state.remove_char();
+                    }
+                }
+                KeyCode::Enter => {
+                    if name_state.input.is_empty() {
+                        let msg = "Secret name cannot be empty".to_string();
+                        self.mode = InputMode::Menu;
+                        self.set_message(msg, MessageType::Error);
+                    } else if value_state.input.is_empty() {
+                        let msg = "Secret value cannot be empty".to_string();
+                        self.mode = InputMode::Menu;
+                        self.set_message(msg, MessageType::Error);
+                    } else {
+                        let name = name_state.input.clone();
+                        let value = value_state.input.clone();
+                        self.mode = InputMode::Menu;
+                        self.handle_set(&name, &value).await?;
+                    }
+                }
+                KeyCode::Esc => {
+                    self.mode = InputMode::Menu;
+                    self.message = None;
+                }
+                _ => {}
+            },
+            InputMode::DeleteSecret { prompt_state } => match key.code {
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    prompt_state.add_char(ch);
+                }
+                KeyCode::Backspace => {
+                    prompt_state.remove_char();
+                }
+                KeyCode::Enter => {
+                    let name = prompt_state.input.clone();
+                    self.handle_delete(&name).await?;
+                    self.mode = InputMode::Menu;
+                }
+                KeyCode::Esc => {
+                    self.mode = InputMode::Menu;
+                    self.message = None;
+                }
+                _ => {}
+            },
+            InputMode::ConfirmDelete { name, selected_ok } => match key.code {
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab => *selected_ok = !*selected_ok,
+                KeyCode::Enter if *selected_ok => {
+                    let name = name.clone();
+                    self.mode = InputMode::ListSecrets;
+                    self.handle_delete(&name).await?;
+                    self.refresh_secrets().await;
+                    self.search_focused = true;
+                }
+                KeyCode::Enter | KeyCode::Esc => {
+                    self.mode = InputMode::ListSecrets;
+                    self.search_focused = true;
+                    self.message = None;
+                }
+                _ => {}
+            },
+            InputMode::ResetPassword => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    crate::keychain::reset_keychain()?;
+                    init_keychain()?;
+                    self.message = Some("Master password reset successfully".to_string());
+                    self.message_type = MessageType::Success;
+                    self.mode = InputMode::Menu;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.mode = InputMode::Menu;
+                    self.message = None;
+                }
+                _ => {}
+            },
+            InputMode::Setup2FA {
+                code_state,
+                secret,
+                qr_code: _,
+                confirming,
+            } => match key.code {
+                KeyCode::Char(ch)
+                    if *confirming && ch.is_ascii_digit() && code_state.input.len() < 6 =>
+                {
+                    code_state.add_char(ch);
+                }
+                KeyCode::Backspace if *confirming => {
+                    code_state.remove_char();
+                }
+                KeyCode::Enter => {
+                    if !*confirming {
+                        *confirming = true;
+                        self.message = None;
+                    } else if code_state.input.len() == 6 {
+                        match verify_code(secret, &code_state.input) {
+                            Ok(true) => {
+                                if let Err(e) = set_totp_secret(secret) {
+                                    self.message = Some(format!("Failed to save 2FA: {}", e));
+                                    self.message_type = MessageType::Error;
+                                } else {
+                                    self.message = Some("2FA enabled successfully!".to_string());
+                                    self.message_type = MessageType::Success;
+                                }
+                                self.mode = InputMode::Menu;
+                            }
+                            Ok(false) => {
+                                self.message = Some("Invalid code. Try again.".to_string());
+                                self.message_type = MessageType::Error;
+                                code_state.input.clear();
+                            }
+                            Err(e) => {
+                                self.message = Some(format!("Error: {}", e));
+                                self.message_type = MessageType::Error;
+                                code_state.input.clear();
+                            }
+                        }
+                    } else {
+                        self.message = Some("Code must be 6 digits".to_string());
+                        self.message_type = MessageType::Error;
+                    }
+                }
+                KeyCode::Esc => {
+                    self.mode = InputMode::Menu;
+                    self.message = None;
+                }
+                _ => {}
+            },
+            InputMode::Disable2FA { code_state } => match key.code {
+                KeyCode::Char(ch) if ch.is_ascii_digit() && code_state.input.len() < 6 => {
+                    code_state.add_char(ch);
+                }
+                KeyCode::Backspace => {
+                    code_state.remove_char();
+                }
+                KeyCode::Enter => {
+                    if code_state.input.len() == 6 {
+                        if let Ok(secret) = get_totp_secret() {
+                            match verify_code(&secret, &code_state.input) {
+                                Ok(true) => {
+                                    if let Err(e) = remove_totp_secret() {
+                                        self.message =
+                                            Some(format!("Failed to disable 2FA: {}", e));
+                                        self.message_type = MessageType::Error;
+                                    } else {
+                                        self.message =
+                                            Some("2FA disabled successfully!".to_string());
+                                        self.message_type = MessageType::Success;
+                                    }
+                                    self.mode = InputMode::Menu;
+                                }
+                                Ok(false) => {
+                                    self.message =
+                                        Some("Invalid code. Cannot disable 2FA.".to_string());
+                                    self.message_type = MessageType::Error;
+                                    code_state.input.clear();
+                                }
+                                Err(e) => {
+                                    self.message = Some(format!("Error: {}", e));
+                                    self.message_type = MessageType::Error;
+                                    code_state.input.clear();
+                                }
+                            }
+                        } else {
+                            self.message = Some("2FA is not configured".to_string());
+                            self.message_type = MessageType::Error;
+                            self.mode = InputMode::Menu;
+                        }
+                    } else {
+                        self.message = Some("Code must be 6 digits".to_string());
+                        self.message_type = MessageType::Error;
+                    }
+                }
+                KeyCode::Esc => {
+                    self.mode = InputMode::Menu;
+                    self.message = None;
+                }
+                _ => {}
+            },
+        }
+
+        Ok(false)
+    }
+
+    async fn activate_menu_item(&mut self, item: MenuItem) -> Result<bool> {
+        match item {
+            MenuItem::Get => {
+                self.mode = InputMode::GetSecret {
+                    prompt_state: InputState::new(),
+                };
             }
-            AppMode::Change => {
-                self.draw_input(frame, chunks[1]);
+            MenuItem::Set => {
+                self.mode = InputMode::SetSecret {
+                    name_state: InputState::new(),
+                    value_state: InputState::new(),
+                    value_focused: false,
+                };
             }
-            AppMode::TwoFA => {
-                self.draw_input(frame, chunks[1]);
+            MenuItem::List => {
+                self.refresh_secrets().await;
+                self.mode = InputMode::ListSecrets;
+                self.search_focused = true;
             }
-            AppMode::SetPassword => {
-                self.draw_input(frame, chunks[1]);
+            MenuItem::Delete if matches!(&self.mode, InputMode::ListSecrets) => {
+                if let Some(name) = self.selected_secret_name() {
+                    self.mode = InputMode::ConfirmDelete {
+                        name,
+                        selected_ok: false,
+                    };
+                } else {
+                    self.set_message("Select a secret to delete".to_string(), MessageType::Info);
+                }
+            }
+            MenuItem::Delete => {
+                self.mode = InputMode::DeleteSecret {
+                    prompt_state: InputState::new(),
+                };
+            }
+            MenuItem::Setup2FA => {
+                let secret = generate_secret();
+                let uri = get_provisioning_uri(&secret, "envault", "envault");
+                let qr_code =
+                    generate_qr_code(&uri).unwrap_or_else(|_| "Failed to generate QR".to_string());
+                self.mode = InputMode::Setup2FA {
+                    code_state: InputState::new(),
+                    secret,
+                    qr_code,
+                    confirming: false,
+                };
+            }
+            MenuItem::Disable2FA => {
+                self.mode = InputMode::Disable2FA {
+                    code_state: InputState::new(),
+                };
+            }
+            MenuItem::Reset => {
+                self.mode = InputMode::ResetPassword;
+            }
+            MenuItem::Exit => return Ok(true),
+        }
+
+        Ok(false)
+    }
+
+    async fn handle_get(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            self.set_message(
+                "Secret name cannot be empty".to_string(),
+                MessageType::Error,
+            );
+            return Ok(());
+        }
+
+        match db::get_secret(name).await {
+            Ok(Some((encrypted_data, iv, tag, _))) => match get_key() {
+                Ok(key) => match crate::encryption::decrypt(&encrypted_data, &iv, &tag, &key) {
+                    Ok(plaintext) => {
+                        self.set_message(format!("Secret: {}", plaintext), MessageType::Success);
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to decrypt: {}", e);
+                        self.set_message(format!("Failed: {}", e), MessageType::Error);
+                    }
+                },
+                Err(e) => {
+                    tracing::error!("Failed to get key: {}", e);
+                    self.set_message(format!("Failed: {}", e), MessageType::Error);
+                }
+            },
+            Ok(None) => {
+                self.set_message(format!("Secret '{}' not found", name), MessageType::Error);
+            }
+            Err(e) => {
+                tracing::error!("DB error: {}", e);
+                self.set_message(format!("Error: {}", e), MessageType::Error);
             }
         }
-        
-        // Footer
-        let footer = Paragraph::new(Line::from(vec![
-            Span::raw(" g:Get s:Set d:Delete f:Forgot c:Change 2:2FA q:Quit "),
-        ]));
-        frame.render_widget(footer, chunks[2]);
+        Ok(())
     }
-    
-    fn draw_menu(&self, frame: &mut Frame<'_>, area: Rect) {
-        let title = if self.message.is_some() { "Menu" } else { "Secrets" };
-        
-        let list_items: Vec<ListItem> = self.secrets.iter().enumerate().map(|(i, name)| {
-            let item = if i == self.selected_secret {
-                ListItem::new(name.clone()).style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-            } else {
-                ListItem::new(name.clone()).style(Style::default().fg(Color::LightGreen))
-            };
-            item
-        }).collect();
-        
-        let list = List::new(list_items)
-            .block(Block::default().title(title).borders(Borders::ALL));
-        
-        frame.render_widget(list, area);
-    }
-    
-    fn draw_input(&self, frame: &mut Frame<'_>, area: Rect) {
-        let prompt = match self.mode {
-            AppMode::Get => "Get secret",
-            AppMode::Set => "Set secret",
-            AppMode::Delete => "Delete secret",
-            AppMode::Forgot => "Forgot secret",
-            AppMode::Change => "Change password",
-            AppMode::TwoFA => "2FA verification",
-            AppMode::SetPassword => "Enter secret value",
-            AppMode::Menu => unreachable!(),
-        };
-        
-        let input_display = if self.mode == AppMode::Change {
-            "*".repeat(self.input.len())
-        } else {
-            self.input.clone()
-        };
-        
-        let paragraph = Paragraph::new(Line::from(vec![
-            Span::raw(prompt),
-            Span::raw(" > "),
-            Span::raw(&input_display),
-        ]))
-        .block(Block::default().borders(Borders::ALL));
-        
-        frame.render_widget(paragraph, area);
-        
-        // Show message if any
-        if let Some(msg) = &self.message {
-            let msg_paragraph = Paragraph::new(Line::from(vec![
-                Span::styled(msg, Style::default().fg(Color::Yellow)),
-            ]));
-            frame.render_widget(msg_paragraph, area);
+
+    async fn handle_set(&mut self, name: &str, value: &str) -> Result<()> {
+        if name.is_empty() {
+            self.set_message(
+                "Secret name cannot be empty".to_string(),
+                MessageType::Error,
+            );
+            return Ok(());
         }
-    }
-    
-    fn handle_menu_key(&self, key: event::KeyEvent) -> Option<MenuAction> {
-        match key.code {
-            KeyCode::Char('g') | KeyCode::Char('G') => Some(MenuAction::Get),
-            KeyCode::Char('s') | KeyCode::Char('S') => Some(MenuAction::Set),
-            KeyCode::Char('d') | KeyCode::Char('D') => Some(MenuAction::Delete),
-            KeyCode::Char('f') | KeyCode::Char('F') => Some(MenuAction::Forgot),
-            KeyCode::Char('c') | KeyCode::Char('C') => Some(MenuAction::Change),
-            KeyCode::Char('2') => Some(MenuAction::TwoFA),
-            KeyCode::Char('q') | KeyCode::Char('Q') => Some(MenuAction::Quit),
-            _ => None,
-        }
-    }
-    
-    fn handle_input_key(&self, key: event::KeyEvent) -> Option<InputAction> {
-        match key.code {
-            KeyCode::Enter => Some(InputAction::Submit),
-            KeyCode::Char('\n') => Some(InputAction::Submit),
-            KeyCode::Esc => Some(InputAction::Cancel),
-            _ => None,
-        }
-    }
-    
-    async fn verify_password(&mut self, _terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<bool> {
-        let _password = get_password_from_user("Enter master password: ")?;
-        
-        // Simple verification - try to get the key
+
         match get_key() {
-            Ok(_) => {
-                self.password_attempts = 0;
-                Ok(true)
-            }
-            Err(_) => {
-                self.password_attempts += 1;
-                self.message = Some("Invalid password".to_string());
-                Ok(false)
-            }
-        }
-    }
-    
-    async fn handle_get(&mut self, name: &str, _terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
-        match db::get_secret(name).await? {
-            Some((encrypted_data, iv, tag, _created_at)) => {
-                let key = get_key()?;
-                let plaintext = crate::encryption::decrypt(&encrypted_data, &iv, &tag, &key)?;
-                self.message = Some(format!("Decrypted: {}", plaintext));
-                // Don't show plaintext in TUI for security
-                self.message = Some("Secret retrieved (check terminal for value)".to_string());
-            }
-            None => {
-                self.message = Some(format!("Secret '{}' not found", name));
+            Ok(key) => match crate::encryption::encrypt(value.as_bytes(), &key) {
+                Ok((encrypted_data, iv, tag)) => {
+                    match db::insert_secret(name, &encrypted_data, &iv, &tag).await {
+                        Ok(_) => {
+                            self.set_message(
+                                format!("Secret '{}' saved", name),
+                                MessageType::Success,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::error!("Failed to save: {}", e);
+                            self.set_message(format!("Failed: {}", e), MessageType::Error);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("Failed to encrypt: {}", e);
+                    self.set_message(format!("Failed: {}", e), MessageType::Error);
+                }
+            },
+            Err(e) => {
+                tracing::error!("Failed to get key: {}", e);
+                self.set_message(format!("Failed: {}", e), MessageType::Error);
             }
         }
         Ok(())
     }
-    
+
     async fn handle_delete(&mut self, name: &str) -> Result<()> {
-        match db::delete_secret(name).await? {
-            true => {
-                self.message = Some(format!("Secret '{}' deleted", name));
+        if name.is_empty() {
+            self.set_message(
+                "Secret name cannot be empty".to_string(),
+                MessageType::Error,
+            );
+            return Ok(());
+        }
+
+        match db::delete_secret(name).await {
+            Ok(true) => {
+                self.set_message(format!("Secret '{}' deleted", name), MessageType::Success);
             }
-            false => {
-                self.message = Some(format!("Secret '{}' not found", name));
+            Ok(false) => {
+                self.set_message(format!("Secret '{}' not found", name), MessageType::Error);
+            }
+            Err(e) => {
+                tracing::error!("Failed to delete: {}", e);
+                self.set_message(format!("Failed: {}", e), MessageType::Error);
             }
         }
         Ok(())
     }
-    
-    async fn handle_forgot(&mut self, name: &str) -> Result<()> {
-        // Mark secret as forgotten (delete it)
-        db::delete_secret(name).await?;
-        self.message = Some(format!("Secret '{}' marked as forgotten", name));
-        Ok(())
+
+    fn set_message(&mut self, msg: String, msg_type: MessageType) {
+        self.message = Some(msg);
+        self.message_type = msg_type;
     }
-    
-    async fn handle_change_password(&mut self) -> Result<()> {
-        crate::keychain::reset_keychain()?;
-        init_keychain()?;
-        self.message = Some("Password changed successfully".to_string());
-        Ok(())
+
+    fn draw(&self, frame: &mut ratatui::Frame) {
+        let size = frame.size();
+        if let InputMode::Setup2FA {
+            qr_code,
+            confirming: false,
+            ..
+        } = &self.mode
+        {
+            self.draw_setup_2fa_qr(frame, size, qr_code);
+            return;
+        }
+
+        if matches!(&self.mode, InputMode::ListSecrets) {
+            let chunks = Self::list_layout(size);
+            self.draw_header(frame, chunks[0]);
+            self.draw_secret_list(frame, chunks[1], chunks[2]);
+            self.draw_menu_actions(frame, chunks[3]);
+            if let Some(msg) = &self.message {
+                self.draw_message(frame, chunks[4], msg);
+            }
+            self.draw_footer(frame, chunks[5]);
+            return;
+        }
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(10),
+                Constraint::Length(4),
+                Constraint::Length(2),
+            ])
+            .split(size);
+
+        self.draw_header(frame, chunks[0]);
+
+        match &self.mode {
+            InputMode::ListSecrets => {}
+            InputMode::Menu => self.draw_menu(frame, chunks[1]),
+            InputMode::GetSecret { prompt_state } => {
+                self.draw_get_input(frame, chunks[1], prompt_state)
+            }
+            InputMode::SetSecret {
+                name_state,
+                value_state,
+                value_focused,
+            } => self.draw_set_input(frame, chunks[1], name_state, value_state, *value_focused),
+            InputMode::DeleteSecret { prompt_state } => {
+                self.draw_delete_input(frame, chunks[1], prompt_state)
+            }
+            InputMode::ConfirmDelete { name, selected_ok } => {
+                self.draw_delete_confirm(frame, chunks[1], name, *selected_ok)
+            }
+            InputMode::ResetPassword => self.draw_reset_confirm(frame, chunks[1]),
+            InputMode::Login2FA { code_state, .. } => {
+                self.draw_code_input(frame, chunks[1], "Login - Enter 2FA Code", code_state)
+            }
+            InputMode::Setup2FA {
+                code_state,
+                secret,
+                qr_code,
+                confirming,
+            } => {
+                if *confirming {
+                    self.draw_setup_2fa(frame, chunks[1], code_state, secret);
+                } else {
+                    self.draw_setup_2fa_qr(frame, size, qr_code);
+                }
+            }
+            InputMode::Disable2FA { code_state } => {
+                self.draw_code_input(frame, chunks[1], "Disable 2FA - Enter Code", code_state)
+            }
+        }
+
+        if let Some(msg) = &self.message {
+            self.draw_message(frame, chunks[2], msg);
+        }
+
+        self.draw_footer(frame, chunks[3]);
     }
-    
-    async fn handle_2fa(&mut self) -> Result<()> {
-        self.message = Some("2FA not implemented yet".to_string());
-        Ok(())
+
+    fn draw_secret_list(&self, frame: &mut ratatui::Frame, search_area: Rect, list_area: Rect) {
+        let search_border = if self.search_focused { HIGHLIGHT } else { FG };
+        let search = Paragraph::new(Line::from(vec![
+            Span::styled("Search: ", Style::default().fg(SUBTLE)),
+            Span::styled(&self.search_query, Style::default().fg(HIGHLIGHT)),
+            Span::styled(
+                if self.search_focused { "_" } else { "" },
+                Style::default().fg(SECONDARY),
+            ),
+        ]))
+        .block(
+            Block::default()
+                .title("Find a secret")
+                .borders(Borders::ALL)
+                .style(Style::default().fg(search_border)),
+        );
+        frame.render_widget(search, search_area);
+
+        let filtered = self.filtered_secrets();
+        let items: Vec<ListItem> = filtered
+            .iter()
+            .map(|name| ListItem::new(Line::from(Span::raw(*name))))
+            .collect();
+        let title = if filtered.is_empty() {
+            "Secrets (no matches)".to_string()
+        } else {
+            format!("Secrets ({}/{})", filtered.len(), self.secrets.len())
+        };
+        let mut state = ListState::default();
+        state.select((!items.is_empty()).then_some(self.selected_secret));
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(FG)),
+            )
+            .highlight_style(Style::default().fg(HIGHLIGHT).add_modifier(Modifier::BOLD))
+            .highlight_symbol("▶ ");
+        frame.render_stateful_widget(list, list_area, &mut state);
+    }
+
+    fn draw_menu_actions(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let cell_width = (area.width as usize / 4).max(1);
+        let lines: Vec<Line> = MenuItem::all()
+            .chunks(4)
+            .map(|items| {
+                Line::from(
+                    items
+                        .iter()
+                        .map(|item| {
+                            let label = format!("[{}] {}", item.number(), item.label());
+                            let text: String = label.chars().take(cell_width).collect();
+                            Span::styled(
+                                format!("{text:<cell_width$}"),
+                                Style::default().fg(SECONDARY),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn draw_delete_confirm(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        name: &str,
+        selected_ok: bool,
+    ) {
+        let ok_style = if selected_ok {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(FG)
+        };
+        let cancel_style = if selected_ok {
+            Style::default().fg(FG)
+        } else {
+            Style::default().fg(HIGHLIGHT).add_modifier(Modifier::BOLD)
+        };
+        let confirmation = Paragraph::new(vec![
+            Line::from(format!("Delete secret '{name}'?")),
+            Line::from(vec![
+                Span::styled("[ OK ]", ok_style),
+                Span::raw("    "),
+                Span::styled("[ Cancel ]", cancel_style),
+            ]),
+        ])
+        .block(
+            Block::default()
+                .title("Confirm Delete")
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FG)),
+        )
+        .alignment(Alignment::Center);
+        frame.render_widget(confirmation, area);
+    }
+
+    fn draw_header(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let title = "🔐 envault";
+        let time = Local::now().format("%H:%M:%S").to_string();
+
+        let header = Paragraph::new(Line::from(vec![
+            Span::styled(
+                title,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(&time, Style::default().fg(SUBTLE)),
+        ]))
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .style(Style::default().fg(FG)),
+        );
+
+        frame.render_widget(header, area);
+    }
+
+    fn draw_menu(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let items: Vec<Line> = MenuItem::all()
+            .iter()
+            .map(|item| {
+                let is_selected = *item == self.selected_menu;
+                let number = item.number();
+                let label = item.label();
+                let description = item.description();
+
+                let number_style = if is_selected {
+                    Style::default().fg(HIGHLIGHT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(SUBTLE)
+                };
+
+                let label_style = if is_selected {
+                    Style::default().fg(HIGHLIGHT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG)
+                };
+
+                let desc_style = if is_selected {
+                    Style::default().fg(SECONDARY)
+                } else {
+                    Style::default().fg(SUBTLE)
+                };
+
+                let prefix = if is_selected { "▶ " } else { "  " };
+
+                Line::from(vec![
+                    Span::raw(prefix),
+                    Span::styled(format!("[{}]", number), number_style),
+                    Span::raw(" "),
+                    Span::styled(label, label_style),
+                    Span::raw(" "),
+                    Span::styled(format!("({})", description), desc_style),
+                ])
+            })
+            .collect();
+
+        let menu = Paragraph::new(items)
+            .block(
+                Block::default()
+                    .title("Main Menu")
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(FG)),
+            )
+            .wrap(Wrap { trim: true });
+
+        frame.render_widget(menu, area);
+    }
+
+    fn draw_get_input(&self, frame: &mut ratatui::Frame, area: Rect, state: &InputState) {
+        let input_text = Paragraph::new(Line::from(vec![
+            Span::raw("Secret Name: "),
+            Span::styled(&state.input, Style::default().fg(HIGHLIGHT)),
+            Span::styled("_", Style::default().fg(SECONDARY)),
+        ]))
+        .block(
+            Block::default()
+                .title("Get Secret")
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FG)),
+        )
+        .wrap(Wrap { trim: true });
+
+        frame.render_widget(input_text, area);
+    }
+
+    fn draw_set_input(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        name_state: &InputState,
+        value_state: &InputState,
+        value_focused: bool,
+    ) {
+        let name_style = if value_focused {
+            Style::default().fg(SECONDARY)
+        } else {
+            Style::default().fg(HIGHLIGHT)
+        };
+
+        let value_style = if value_focused {
+            Style::default().fg(HIGHLIGHT)
+        } else {
+            Style::default().fg(SUBTLE)
+        };
+
+        let lines = vec![
+            Line::from(vec![
+                Span::raw("Name: "),
+                Span::styled(&name_state.input, name_style),
+            ]),
+            Line::from(vec![
+                Span::raw("Value: "),
+                Span::styled(&value_state.input, value_style),
+            ]),
+        ];
+
+        let input_text = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title("Set Secret")
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(FG)),
+            )
+            .wrap(Wrap { trim: true });
+
+        frame.render_widget(input_text, area);
+    }
+
+    fn draw_delete_input(&self, frame: &mut ratatui::Frame, area: Rect, state: &InputState) {
+        let input_text = Paragraph::new(Line::from(vec![
+            Span::raw("Secret Name: "),
+            Span::styled(&state.input, Style::default().fg(ACCENT)),
+            Span::styled("_", Style::default().fg(SECONDARY)),
+        ]))
+        .block(
+            Block::default()
+                .title("Delete Secret")
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FG)),
+        )
+        .wrap(Wrap { trim: true });
+
+        frame.render_widget(input_text, area);
+    }
+
+    fn draw_code_input(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        title: &str,
+        state: &InputState,
+    ) {
+        let input_text = Paragraph::new(vec![
+            Line::from("Enter the 6-digit code from your authenticator app."),
+            Line::from(vec![
+                Span::raw("Code: "),
+                Span::styled(&state.input, Style::default().fg(HIGHLIGHT)),
+                Span::styled("_", Style::default().fg(SECONDARY)),
+            ]),
+        ])
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FG)),
+        )
+        .alignment(Alignment::Center);
+
+        frame.render_widget(input_text, area);
+    }
+
+    fn draw_setup_2fa(
+        &self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        code_state: &InputState,
+        secret: &str,
+    ) {
+        let mut lines = vec![
+            Line::from("Enter the 6-digit code from your authenticator app."),
+            Line::from(vec![
+                Span::raw("Secret: "),
+                Span::styled(secret, Style::default().fg(SECONDARY)),
+            ]),
+        ];
+        lines.push(Line::from(vec![
+            Span::raw("Code: "),
+            Span::styled(&code_state.input, Style::default().fg(HIGHLIGHT)),
+            Span::styled("_", Style::default().fg(SECONDARY)),
+        ]));
+
+        let input_text = Paragraph::new(lines).block(
+            Block::default()
+                .title("Setup 2FA - Verify")
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FG)),
+        );
+
+        frame.render_widget(input_text, area);
+    }
+
+    fn draw_setup_2fa_qr(&self, frame: &mut ratatui::Frame, area: Rect, qr_code: &str) {
+        let lines: Vec<_> = qr_code.lines().map(Line::from).collect();
+        let qr_width = lines.first().map_or(0, |line| line.width());
+        let fits = area.width as usize >= qr_width + 2 && area.height as usize >= lines.len() + 2;
+        let (content, title) = if fits {
+            (lines, "Scan QR, then press ENTER")
+        } else {
+            (
+                vec![
+                    Line::from("Terminal is too small to display the QR code without distortion."),
+                    Line::from("Resize the terminal and retry, or press ESC to cancel."),
+                ],
+                "Setup 2FA",
+            )
+        };
+
+        let display = Paragraph::new(content)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(FG)),
+            )
+            .alignment(Alignment::Center);
+
+        frame.render_widget(display, area);
+    }
+
+    fn draw_reset_confirm(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let confirmation = Paragraph::new(Line::from(vec![
+            Span::raw("Reset master password? "),
+            Span::styled(
+                "(y/n)",
+                Style::default().fg(SECONDARY).add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .block(
+            Block::default()
+                .title("Reset Password")
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FG)),
+        )
+        .alignment(Alignment::Center);
+
+        frame.render_widget(confirmation, area);
+    }
+
+    fn draw_message(&self, frame: &mut ratatui::Frame, area: Rect, msg: &str) {
+        let color = match self.message_type {
+            MessageType::Success => HIGHLIGHT,
+            MessageType::Error => ACCENT,
+            MessageType::Info => SECONDARY,
+        };
+
+        let message = Paragraph::new(msg)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .style(Style::default().fg(color)),
+            )
+            .style(Style::default().fg(color))
+            .wrap(Wrap { trim: true });
+
+        frame.render_widget(message, area);
+    }
+
+    fn draw_footer(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let hints = match &self.mode {
+            InputMode::Menu => "↑↓ Navigate  |  ENTER Select  |  CTRL+C Exit",
+            InputMode::ListSecrets => {
+                "Type to search  |  ↑↓ Select  |  ENTER View  |  TAB + number for menu  |  CTRL+C Exit"
+            }
+            InputMode::GetSecret { .. } | InputMode::DeleteSecret { .. } => {
+                "Type name  |  ENTER  |  ESC Cancel"
+            }
+            InputMode::ConfirmDelete { .. } => "←→/TAB Select  |  ENTER Confirm  |  ESC Cancel",
+            InputMode::SetSecret { .. } => "Type  |  TAB  |  ENTER Save  |  ESC",
+            InputMode::ResetPassword => "y/n  |  ENTER  |  ESC",
+            InputMode::Login2FA { .. }
+            | InputMode::Setup2FA { .. }
+            | InputMode::Disable2FA { .. } => "Type 6-digit code  |  ENTER  |  ESC",
+        };
+
+        let footer = Paragraph::new(Line::from(Span::styled(hints, Style::default().fg(SUBTLE))))
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .style(Style::default().fg(FG)),
+            )
+            .alignment(Alignment::Center);
+
+        frame.render_widget(footer, area);
     }
 }
 
-enum MenuAction {
-    Get,
-    Set,
-    Delete,
-    Forgot,
-    Change,
-    TwoFA,
-    Quit,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-enum InputAction {
-    Submit,
-    Cancel,
+    #[test]
+    fn starts_in_searchable_secret_list() {
+        let app = App::new();
+
+        assert!(matches!(&app.mode, InputMode::ListSecrets));
+        assert!(app.search_focused);
+    }
+
+    #[test]
+    fn secret_search_is_case_insensitive_and_selection_uses_filtered_names() {
+        let mut app = App::new();
+        app.secrets = vec!["GitHub".to_string(), "AWS".to_string()];
+        app.search_query = "git".to_string();
+
+        assert_eq!(app.filtered_secrets(), vec!["GitHub"]);
+        assert_eq!(app.selected_secret_name().as_deref(), Some("GitHub"));
+
+        app.search_query = "missing".to_string();
+        assert!(app.filtered_secrets().is_empty());
+        assert_eq!(app.selected_secret_name(), None);
+    }
 }
