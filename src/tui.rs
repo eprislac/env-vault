@@ -1764,6 +1764,36 @@ mod tests {
     }
 
     #[test]
+    fn selected_row_foreground_matches_terminal_background_unless_age_warning_applies() {
+        fn render_selected_foreground(created_at: DateTime<Utc>) -> Color {
+            let mut app = App::new();
+            app.secrets = vec![("zebra".to_string(), created_at)];
+            let backend = ratatui::backend::TestBackend::new(40, 11);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    app.draw_secret_list(frame, Rect::new(0, 0, 40, 3), Rect::new(0, 3, 40, 8))
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .find(|cell| cell.symbol() == "z")
+                .unwrap()
+                .fg
+        }
+
+        let now = Utc::now();
+        assert_eq!(render_selected_foreground(now), Color::Black);
+        assert_eq!(
+            render_selected_foreground(now - ChronoDuration::days(91)),
+            ACCENT
+        );
+    }
+
+    #[test]
     fn secret_search_is_case_insensitive_and_selection_uses_filtered_names() {
         let mut app = App::new();
         let created_at = Utc::now();
