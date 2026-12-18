@@ -28,6 +28,7 @@ use crate::totp::{generate_qr_code, generate_secret, get_provisioning_uri, verif
 const FG: Color = Color::Rgb(235, 219, 178);
 const ACCENT: Color = Color::Rgb(251, 73, 52); // Red
 const HIGHLIGHT: Color = Color::Rgb(184, 187, 38); // Green
+const SELECTED_BG: Color = Color::Rgb(152, 151, 26);
 const SECONDARY: Color = Color::Rgb(131, 165, 152); // Aqua
 const SUBTLE: Color = Color::Rgb(168, 153, 132); // Gray
 
@@ -1290,7 +1291,12 @@ impl App {
                     .borders(Borders::ALL)
                     .style(Style::default().fg(FG)),
             )
-            .highlight_style(Style::default().bg(HIGHLIGHT).add_modifier(Modifier::BOLD))
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(SELECTED_BG)
+                    .add_modifier(Modifier::BOLD),
+            )
             .highlight_symbol("▶ ");
         let mut state = TableState::default();
         state.select((!filtered.is_empty()).then_some(self.selected_secret));
