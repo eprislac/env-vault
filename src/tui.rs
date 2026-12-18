@@ -1263,9 +1263,12 @@ impl App {
         let now = Utc::now();
         let rows: Vec<Row> = filtered
             .iter()
-            .map(|(name, created_at)| {
+            .enumerate()
+            .map(|(index, (name, created_at))| {
                 let style = if is_older_than_ninety_days(created_at, &now) {
                     Style::default().fg(ACCENT)
+                } else if index == self.selected_secret {
+                    Style::default().fg(Color::Black)
                 } else {
                     Style::default().fg(FG)
                 };
@@ -1293,7 +1296,6 @@ impl App {
             )
             .highlight_style(
                 Style::default()
-                    .fg(Color::Black)
                     .bg(SELECTED_BG)
                     .add_modifier(Modifier::BOLD),
             )
