@@ -28,7 +28,6 @@ use crate::totp::{generate_qr_code, generate_secret, get_provisioning_uri, verif
 const FG: Color = Color::Rgb(235, 219, 178);
 const ACCENT: Color = Color::Rgb(251, 73, 52); // Red
 const HIGHLIGHT: Color = Color::Rgb(184, 187, 38); // Green
-const SELECTED_BG: Color = Color::Rgb(152, 151, 26);
 const SECONDARY: Color = Color::Rgb(131, 165, 152); // Aqua
 const SUBTLE: Color = Color::Rgb(168, 153, 132); // Gray
 
@@ -1265,10 +1264,16 @@ impl App {
             .iter()
             .enumerate()
             .map(|(index, (name, created_at))| {
+                let selected = index == self.selected_secret;
                 let style = if is_older_than_ninety_days(created_at, &now) {
-                    Style::default().fg(ACCENT)
-                } else if index == self.selected_secret {
-                    Style::default().fg(Color::Black)
+                    let style = Style::default().fg(ACCENT);
+                    if selected {
+                        style.add_modifier(Modifier::BOLD)
+                    } else {
+                        style
+                    }
+                } else if selected {
+                    Style::default().fg(HIGHLIGHT).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(FG)
                 };
@@ -1293,11 +1298,6 @@ impl App {
                     .title(title)
                     .borders(Borders::ALL)
                     .style(Style::default().fg(FG)),
-            )
-            .highlight_style(
-                Style::default()
-                    .bg(SELECTED_BG)
-                    .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("▶ ");
         let mut state = TableState::default();
@@ -1764,8 +1764,8 @@ mod tests {
     }
 
     #[test]
-    fn selected_row_foreground_matches_terminal_background_unless_age_warning_applies() {
-        fn render_selected_foreground(created_at: DateTime<Utc>) -> Color {
+    fn selected_row_uses_menu_colors_without_a_highlight_bar() {
+        fn render_selected_style(created_at: DateTime<Utc>) -> (Color, Color) {
             let mut app = App::new();
             app.secrets = vec![("zebra".to_string(), created_at)];
             let backend = ratatui::backend::TestBackend::new(40, 11);
@@ -1775,21 +1775,21 @@ mod tests {
                     app.draw_secret_list(frame, Rect::new(0, 0, 40, 3), Rect::new(0, 3, 40, 8))
                 })
                 .unwrap();
-            terminal
+            let cell = terminal
                 .backend()
                 .buffer()
                 .content
                 .iter()
                 .find(|cell| cell.symbol() == "z")
-                .unwrap()
-                .fg
+                .unwrap();
+            (cell.fg, cell.bg)
         }
 
         let now = Utc::now();
-        assert_eq!(render_selected_foreground(now), Color::Black);
+        assert_eq!(render_selected_style(now), (HIGHLIGHT, Color::Reset));
         assert_eq!(
-            render_selected_foreground(now - ChronoDuration::days(91)),
-            ACCENT
+            render_selected_style(now - ChronoDuration::days(91)),
+            (ACCENT, Color::Reset)
         );
     }
 
